@@ -7,6 +7,7 @@ interface FileUploadFieldProps {
   accept?: string;
   maxMb?: number;
   uploading?: boolean;
+  disabled?: boolean;
   selectedFile: File | null;
   onSelectFile: (file: File | null) => void;
   helperText?: string;
@@ -17,15 +18,17 @@ export function FileUploadField({
   accept = '.pdf,.docx',
   maxMb = 25,
   uploading = false,
+  disabled = false,
   selectedFile,
   onSelectFile,
   helperText,
 }: FileUploadFieldProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
+  const isBlocked = disabled || uploading;
 
   const handleFiles = (files: FileList | null) => {
-    if (!files || !files[0]) return;
+    if (isBlocked || !files || !files[0]) return;
     onSelectFile(files[0]);
   };
 
@@ -37,26 +40,30 @@ export function FileUploadField({
       <div
         onDragOver={(e) => {
           e.preventDefault();
-          setDragOver(true);
+          if (!isBlocked) setDragOver(true);
         }}
         onDragLeave={() => setDragOver(false)}
         onDrop={(e) => {
           e.preventDefault();
           setDragOver(false);
-          handleFiles(e.dataTransfer.files);
+          if (!isBlocked) handleFiles(e.dataTransfer.files);
         }}
-        onClick={() => !uploading && inputRef.current?.click()}
+        onClick={() => !isBlocked && inputRef.current?.click()}
+        aria-disabled={isBlocked}
         className={cn(
-          'cursor-pointer rounded-lg border border-dashed p-4 transition-colors flex items-center justify-between gap-3',
-          dragOver
-            ? 'border-blue-600 bg-blue-50/60 dark:bg-blue-950/30'
-            : 'border-slate-300 dark:border-slate-700 hover:border-blue-500 bg-slate-50/50 dark:bg-slate-900/50'
+          'rounded-lg border border-dashed p-4 transition-colors flex items-center justify-between gap-3',
+          isBlocked
+            ? 'cursor-not-allowed opacity-60 border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/30'
+            : dragOver
+              ? 'cursor-pointer border-blue-600 bg-blue-50/60 dark:bg-blue-950/30'
+              : 'cursor-pointer border-slate-300 dark:border-slate-700 hover:border-blue-500 bg-slate-50/50 dark:bg-slate-900/50'
         )}
       >
         <input
           ref={inputRef}
           type="file"
           accept={accept}
+          disabled={isBlocked}
           className="hidden"
           onChange={(e) => handleFiles(e.target.files)}
         />
@@ -72,7 +79,11 @@ export function FileUploadField({
           </div>
           <div className="min-w-0">
             <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
-              {selectedFile ? selectedFile.name : 'Klik atau seret berkas ke area ini'}
+              {selectedFile
+                ? selectedFile.name
+                : disabled
+                  ? 'Unggah berkas sementara dikunci'
+                  : 'Klik atau seret berkas ke area ini'}
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
               {selectedFile
@@ -81,7 +92,7 @@ export function FileUploadField({
             </p>
           </div>
         </div>
-        {selectedFile && (
+        {selectedFile && !isBlocked && (
           <button
             type="button"
             onClick={(e) => {

@@ -470,6 +470,12 @@ export interface GraduationRecord {
   thesis?: ThesisSubmission;
 }
 
+export type NotificationSourceCategory =
+  | 'mahasiswa'
+  | 'dosen_pembimbing'
+  | 'dosen_penguji'
+  | 'sistem';
+
 export interface AppNotification {
   id: string;
   user_id: string;
@@ -478,8 +484,53 @@ export interface AppNotification {
   category: string;
   entity_type: string | null;
   entity_id: string | null;
+  actor_id?: string | null;
+  actor_name?: string | null;
+  actor_role?: string | null;
+  source_category?: NotificationSourceCategory;
+  target_page?: string | null;
   is_read: boolean;
   read_at: string | null;
+  created_at: string;
+}
+
+export type DefenseChecklistStatus =
+  | 'belum_terpenuhi'
+  | 'menunggu_verifikasi'
+  | 'perlu_revisi'
+  | 'terpenuhi';
+
+export interface DefenseChecklistItem {
+  requirement_id: string;
+  title: string;
+  description: string | null;
+  requirement_type: 'academic' | 'administrative' | 'document' | 'guidance';
+  rule_key: string | null;
+  rule_value: string | null;
+  is_required: boolean;
+  sort_order: number;
+  evaluation_mode: 'system' | 'verification';
+  status: DefenseChecklistStatus;
+  detail_text: string | null;
+  student_note: string | null;
+  verifier_notes: string | null;
+  verifier_role: string | null;
+  verified_at: string | null;
+  requested_at: string | null;
+}
+
+export interface DefenseChecklistLog {
+  id: string;
+  checklist_id: string | null;
+  thesis_id: string;
+  student_id: string;
+  requirement_id: string;
+  previous_status: string | null;
+  new_status: string;
+  changed_by: string | null;
+  changed_by_name: string | null;
+  changed_by_role: string | null;
+  notes: string | null;
   created_at: string;
 }
 

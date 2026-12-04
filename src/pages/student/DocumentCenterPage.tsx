@@ -1,40 +1,29 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Download,
   Edit3,
   Eye,
-  FilePlus2,
   History,
-  Loader2,
-  RefreshCw,
   Trash2,
 } from 'lucide-react';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { DocumentViewerModal } from '../../components/ui/DocumentViewerModal';
-import { FileUploadField } from '../../components/ui/FileUploadField';
 import { Drawer, Modal } from '../../components/ui/Modal';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
-import { logActivity, supabase, uploadPrivateDocument } from '../../lib/supabase';
+import { getSignedDocumentUrl, logActivity, supabase } from '../../lib/supabase';
 import { DOCUMENT_CATEGORY_LABELS, formatDateTime, formatFileSize } from '../../lib/utils';
-import type { DocumentCategory, ThesisDocument, ThesisSubmission } from '../../types/database';
+import type { ThesisDocument } from '../../types/database';
 
 export function DocumentCenterPage() {
-  const { profile, systemSettings } = useAuth();
+  const { profile } = useAuth();
   const { showToast } = useToast();
 
   const [loading, setLoading] = useState(true);
   const [documents, setDocuments] = useState<ThesisDocument[]>([]);
-  const [thesis, setThesis] = useState<ThesisSubmission | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
-
-  // Upload / Replace modal
-  const [uploadOpen, setUploadOpen] = useState(false);
-  const [replacingDoc, setReplacingDoc] = useState<ThesisDocument | null>(null);
-  const [docCategory, setDocCategory] = useState<DocumentCategory>('proposal');
-  const [docTitle, setDocTitle] = useState('');
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [uploading, setUploading] = useState(false);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
 
   // Rename modal
   const [renameTarget, setRenameTarget] = useState<ThesisDocument | null>(null);
@@ -50,22 +39,12 @@ export function DocumentCenterPage() {
   const loadData = useCallback(async () => {
     if (!profile?.id) return;
     setLoading(true);
-    const [{ data: tData }, { data: dData }] = await Promise.all([
-      supabase
-        .from('thesis_submissions')
-        .select('*')
-        .eq('student_id', profile.id)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle(),
-      supabase
-        .from('thesis_documents')
-        .select('*')
-        .eq('student_id', profile.id)
-        .order('created_at', { ascending: false }),
-    ]);
+    const { data: dData } = await supabase
+      .from('thesis_documents')
+      .select('*')
+      .eq('student_id', profile.id)
+      .order('created_at', { ascending: false });
 
-    setThesis((tData as ThesisSubmission) || null);
     setDocuments((dData || []) as ThesisDocument[]);
     setLoading(false);
   }, [profile?.id]);
@@ -78,36 +57,22 @@ export function DocumentCenterPage() {
   const filteredDocs =
     categoryFilter === 'all' ? latestDocs : latestDocs.filter((d) => d.category === categoryFilter);
 
-  const handleUploadSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!profile || !selectedFile || !docTitle.trim()) return;
-    setUploading(true);
+  const handleDownload = async (doc: ThesisDocument) => {
+    setDownloadingId(doc.id);
+    const signedUrl = await getSignedDocumentUrl(doc.bucket_name, doc.file_path, 300);
+    setDownloadingId(null);
 
-    const res = await uploadPrivateDocument({
-      file: selectedFile,
-      userId: profile.id,
-      studentId: profile.id,
-      category: replacingDoc ? replacingDoc.category : docCategory,
-      title: docTitle.trim(),
-      thesisId: thesis?.id || null,
-      parentDocumentId: replacingDoc?.id || null,
-      versionNumber: replacingDoc ? replacingDoc.version_number + 1 : 1,
-      maxUploadMb: systemSettings?.max_upload_mb || 25,
-      allowedFormats: systemSettings?.allowed_file_formats || ['pdf', 'docx', 'png', 'jpg'],
-    });
-
-    setUploading(false);
-    if (res.error) {
-      showToast('Gagal mengunggah dokumen', 'error', res.error);
+    if (!signedUrl) {
+      showToast('Gagal mengunduh dokumen', 'error', 'Signed URL tidak dapat dibuat.');
       return;
     }
 
-    setUploadOpen(false);
-    setReplacingDoc(null);
-    setSelectedFile(null);
-    setDocTitle('');
-    showToast(replacingDoc ? 'Versi baru dokumen diunggah' : 'Dokumen berhasil diunggah', 'success');
-    loadData();
+    const link = document.createElement('a');
+    link.href = signedUrl;
+    link.download = doc.file_name || `${doc.title}.pdf`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   };
 
   const handleRename = async (e: React.FormEvent) => {
@@ -143,7 +108,11 @@ export function DocumentCenterPage() {
 
   const openVersionHistory = (doc: ThesisDocument) => {
     const chain = documents
-      .filter((d) => d.category === doc.category && (d.id === doc.id || d.parent_document_id === doc.id || doc.parent_document_id === d.id))
+      .filter(
+        (d) =>
+          d.category === doc.category &&
+          (d.id === doc.id || d.parent_document_id === doc.id || doc.parent_document_id === d.id)
+      )
       .sort((a, b) => b.version_number - a.version_number);
     setHistoryDocs(chain.length > 0 ? chain : [doc]);
   };
@@ -198,7 +167,7 @@ export function DocumentCenterPage() {
         <div className="inline-flex items-center gap-1">
           <button
             type="button"
-            title="Pratinjau / Unduh"
+            title="Pratinjau Dokumen"
             onClick={() => setPreviewDoc(d)}
             className="p-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
           >
@@ -206,15 +175,12 @@ export function DocumentCenterPage() {
           </button>
           <button
             type="button"
-            title="Ganti File (Versi Baru)"
-            onClick={() => {
-              setReplacingDoc(d);
-              setDocTitle(d.title);
-              setUploadOpen(true);
-            }}
-            className="p-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+            title="Unduh Dokumen"
+            disabled={downloadingId === d.id}
+            onClick={() => handleDownload(d)}
+            className="p-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 disabled:opacity-50"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <Download className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
@@ -252,25 +218,11 @@ export function DocumentCenterPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight">Document Center</h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Repositori aman untuk seluruh berkas tugas akhir pada private storage terenkripsi.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => {
-            setReplacingDoc(null);
-            setDocTitle('');
-            setUploadOpen(true);
-          }}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white transition-colors shrink-0"
-        >
-          <FilePlus2 className="w-4 h-4" />
-          Unggah Dokumen Baru
-        </button>
+      <div>
+        <h1 className="text-xl font-bold tracking-tight">Document Center</h1>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          Repositori aman untuk melihat, membuka, mengunduh, dan memantau riwayat versi seluruh berkas tugas akhir Anda.
+        </p>
       </div>
 
       <DataTable
@@ -283,9 +235,7 @@ export function DocumentCenterPage() {
           d.title.toLowerCase().includes(q) || d.file_name.toLowerCase().includes(q)
         }
         emptyTitle="Belum ada dokumen tersimpan"
-        emptyDescription="Unggah proposal, naskah bab, surat penelitian, bukti pembayaran, atau berkas sidang Anda di sini."
-        emptyActionLabel="Unggah Dokumen"
-        onEmptyAction={() => setUploadOpen(true)}
+        emptyDescription="Dokumen yang Anda unggah melalui tahapan Progres Bab, Bimbingan, Pendaftaran Ujian TA, Plagiasi, dan Yudisium akan terarsip otomatis di sini."
         toolbarExtra={
           <select
             value={categoryFilter}
@@ -301,71 +251,6 @@ export function DocumentCenterPage() {
           </select>
         }
       />
-
-      {/* Upload / Replace Modal */}
-      <Modal
-        open={uploadOpen}
-        onClose={() => setUploadOpen(false)}
-        title={replacingDoc ? 'Ganti File (Buat Versi Baru)' : 'Unggah Dokumen Tugas Akhir'}
-      >
-        <form onSubmit={handleUploadSubmit} className="space-y-4">
-          {!replacingDoc && (
-            <div>
-              <label className="block text-xs font-medium mb-1">Kategori Dokumen *</label>
-              <select
-                value={docCategory}
-                onChange={(e) => setDocCategory(e.target.value as DocumentCategory)}
-                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              >
-                {Object.entries(DOCUMENT_CATEGORY_LABELS).map(([k, v]) => (
-                  <option key={k} value={k}>
-                    {v}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          <div>
-            <label className="block text-xs font-medium mb-1">Nama / Judul Dokumen *</label>
-            <input
-              type="text"
-              required
-              value={docTitle}
-              onChange={(e) => setDocTitle(e.target.value)}
-              placeholder="Contoh: Surat Izin Penelitian Instansi"
-              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-            />
-          </div>
-
-          <FileUploadField
-            label="Pilih Berkas *"
-            accept=".pdf,.docx,.png,.jpg,.jpeg"
-            maxMb={systemSettings?.max_upload_mb || 25}
-            uploading={uploading}
-            selectedFile={selectedFile}
-            onSelectFile={setSelectedFile}
-          />
-
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setUploadOpen(false)}
-              className="px-4 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700"
-            >
-              Batal
-            </button>
-            <button
-              type="submit"
-              disabled={uploading || !selectedFile}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-50"
-            >
-              {uploading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              Simpan Dokumen
-            </button>
-          </div>
-        </form>
-      </Modal>
 
       {/* Rename Modal */}
       <Modal
@@ -450,14 +335,25 @@ export function DocumentCenterPage() {
               <p className="text-[11px] font-mono text-slate-400">
                 {formatFileSize(d.file_size)} · {formatDateTime(d.created_at)}
               </p>
-              <button
-                type="button"
-                onClick={() => setPreviewDoc(d)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-700"
-              >
-                <Eye className="w-3.5 h-3.5" />
-                Pratinjau
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPreviewDoc(d)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Pratinjau
+                </button>
+                <button
+                  type="button"
+                  disabled={downloadingId === d.id}
+                  onClick={() => handleDownload(d)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Unduh
+                </button>
+              </div>
             </div>
           ))}
         </div>

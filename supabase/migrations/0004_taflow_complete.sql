@@ -580,12 +580,42 @@ CREATE TABLE IF NOT EXISTS public.notifications (
   category TEXT NOT NULL DEFAULT 'general',
   entity_type TEXT,
   entity_id UUID,
+  actor_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  actor_name TEXT,
+  actor_role TEXT,
+  source_category TEXT NOT NULL DEFAULT 'sistem' CHECK (source_category IN ('mahasiswa', 'dosen_pembimbing', 'dosen_penguji', 'sistem')),
+  target_page TEXT,
   is_read BOOLEAN NOT NULL DEFAULT FALSE,
   read_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.notifications
+  ADD COLUMN IF NOT EXISTS actor_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS actor_name TEXT,
+  ADD COLUMN IF NOT EXISTS actor_role TEXT,
+  ADD COLUMN IF NOT EXISTS source_category TEXT NOT NULL DEFAULT 'sistem',
+  ADD COLUMN IF NOT EXISTS target_page TEXT;
+
+DO $$
+DECLARE
+  v_conname TEXT;
+BEGIN
+  FOR v_conname IN
+    SELECT c.conname FROM pg_constraint c
+    JOIN pg_class t ON c.conrelid = t.oid
+    JOIN pg_namespace n ON t.relnamespace = n.oid
+    WHERE n.nspname = 'public' AND t.relname = 'notifications' AND c.contype = 'c'
+      AND pg_get_constraintdef(c.oid) ILIKE '%source_category%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.notifications DROP CONSTRAINT IF EXISTS %I;', v_conname);
+  END LOOP;
+  ALTER TABLE public.notifications ADD CONSTRAINT notifications_source_category_check
+    CHECK (source_category IN ('mahasiswa', 'dosen_pembimbing', 'dosen_penguji', 'sistem'));
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON public.notifications(user_id, is_read, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_source_cat ON public.notifications(user_id, source_category, is_read, created_at DESC);
 
 -- 21. activity_logs (Immutable audit log)
 CREATE TABLE IF NOT EXISTS public.activity_logs (
@@ -750,6 +780,46 @@ CREATE TABLE IF NOT EXISTS public.password_reset_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_pwd_reset_tokens_user ON public.password_reset_tokens(user_id, expires_at DESC);
 
+-- 29. defense_requirement_statuses (Verified Checklist Persyaratan Ujian Tugas Akhir per student & thesis)
+CREATE TABLE IF NOT EXISTS public.defense_requirement_statuses (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  thesis_id UUID NOT NULL REFERENCES public.thesis_submissions(id) ON DELETE CASCADE,
+  student_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  requirement_id UUID NOT NULL REFERENCES public.submission_requirements(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'belum_terpenuhi' CHECK (status IN ('belum_terpenuhi', 'menunggu_verifikasi', 'perlu_revisi', 'terpenuhi')),
+  student_note TEXT,
+  evidence_document_id UUID REFERENCES public.thesis_documents(id) ON DELETE SET NULL,
+  verifier_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  verifier_role TEXT,
+  verifier_notes TEXT,
+  requested_at TIMESTAMPTZ,
+  verified_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (thesis_id, requirement_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_def_req_status_thesis ON public.defense_requirement_statuses(thesis_id, status);
+CREATE INDEX IF NOT EXISTS idx_def_req_status_student ON public.defense_requirement_statuses(student_id);
+
+-- 30. defense_checklist_logs (Audit history of defense checklist verification changes)
+CREATE TABLE IF NOT EXISTS public.defense_checklist_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  checklist_id UUID REFERENCES public.defense_requirement_statuses(id) ON DELETE CASCADE,
+  thesis_id UUID NOT NULL REFERENCES public.thesis_submissions(id) ON DELETE CASCADE,
+  student_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  requirement_id UUID NOT NULL REFERENCES public.submission_requirements(id) ON DELETE CASCADE,
+  previous_status TEXT,
+  new_status TEXT NOT NULL,
+  changed_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  changed_by_name TEXT,
+  changed_by_role TEXT,
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_def_chk_logs_thesis ON public.defense_checklist_logs(thesis_id, created_at DESC);
+
 -- Attach updated_at triggers
 DO $$
 DECLARE
@@ -760,7 +830,8 @@ BEGIN
     'thesis_submissions', 'thesis_documents', 'thesis_progress', 'supervision_sessions',
     'seminar_registrations', 'defense_registrations', 'exam_schedules', 'exam_scores',
     'plagiarism_checks', 'graduation_records', 'system_settings', 'official_decrees',
-    'graduation_certificates', 'thesis_revisions', 'password_reset_attempts'
+    'graduation_certificates', 'thesis_revisions', 'password_reset_attempts',
+    'defense_requirement_statuses'
   ]
   LOOP
     EXECUTE format('DROP TRIGGER IF EXISTS trg_%I_updated_at ON public.%I;', tbl, tbl);
@@ -2430,6 +2501,1217 @@ $$;
 GRANT EXECUTE ON FUNCTION public.save_certificate_config(JSONB) TO authenticated;
 
 -- ============================================================================
+-- SECTION 5B: DEFENSE CHECKLIST EVALUATION, VALIDATION & SUPERADMIN NOTIFICATIONS
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.get_student_defense_checklist(
+  p_thesis_id UUID,
+  p_student_id UUID DEFAULT NULL
+)
+RETURNS TABLE (
+  requirement_id UUID,
+  title TEXT,
+  description TEXT,
+  requirement_type TEXT,
+  rule_key TEXT,
+  rule_value TEXT,
+  is_required BOOLEAN,
+  sort_order INTEGER,
+  evaluation_mode TEXT,
+  status TEXT,
+  detail_text TEXT,
+  student_note TEXT,
+  verifier_notes TEXT,
+  verifier_role TEXT,
+  verified_at TIMESTAMPTZ,
+  requested_at TIMESTAMPTZ
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_thesis public.thesis_submissions%ROWTYPE;
+  v_student_id UUID;
+  v_profile public.profiles%ROWTYPE;
+  v_program public.programs%ROWTYPE;
+  v_settings public.system_settings%ROWTYPE;
+  v_req RECORD;
+  v_manual public.defense_requirement_statuses%ROWTYPE;
+  v_confirmed_ch INTEGER;
+  v_needs_rev_ch INTEGER;
+  v_waiting_ch INTEGER;
+  v_target_ch INTEGER;
+  v_completed_sess INTEGER;
+  v_pending_sess INTEGER;
+  v_target_sess INTEGER;
+  v_target_sks INTEGER;
+  v_target_gpa NUMERIC;
+  v_def_reg public.defense_registrations%ROWTYPE;
+  v_has_sec_sup BOOLEAN;
+  v_plag_status TEXT;
+  v_eval_mode TEXT;
+  v_status TEXT;
+  v_detail TEXT;
+BEGIN
+  SELECT * INTO v_thesis FROM public.thesis_submissions WHERE id = p_thesis_id;
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  v_student_id := COALESCE(p_student_id, v_thesis.student_id);
+
+  IF auth.uid() IS NOT NULL
+     AND auth.uid() <> v_student_id
+     AND NOT public.is_program_admin()
+     AND NOT public.is_assigned_supervisor(p_thesis_id)
+     AND NOT public.is_assigned_examiner(p_thesis_id) THEN
+    RAISE EXCEPTION 'Unauthorized: tidak memiliki akses ke checklist mahasiswa ini.';
+  END IF;
+
+  SELECT * INTO v_profile FROM public.profiles WHERE id = v_student_id;
+  SELECT * INTO v_program FROM public.programs WHERE id = COALESCE(v_thesis.program_id, v_profile.program_id);
+  SELECT * INTO v_settings FROM public.system_settings ORDER BY updated_at DESC NULLS LAST LIMIT 1;
+
+  SELECT COUNT(*) FILTER (WHERE ts.status IN ('confirmed', 'approved')),
+         COUNT(*) FILTER (WHERE ts.status = 'needs_revision'),
+         COUNT(*) FILTER (WHERE ts.status IN ('waiting_review', 'waiting_confirmation'))
+  INTO v_confirmed_ch, v_needs_rev_ch, v_waiting_ch
+  FROM public.thesis_progress ts
+  WHERE ts.thesis_id = p_thesis_id;
+
+  SELECT COUNT(*) FILTER (WHERE ss.status = 'completed'),
+         COUNT(*) FILTER (WHERE ss.status IN ('requested', 'scheduled', 'rescheduled'))
+  INTO v_completed_sess, v_pending_sess
+  FROM public.supervision_sessions ss
+  WHERE ss.thesis_id = p_thesis_id;
+
+  SELECT * INTO v_def_reg
+  FROM public.defense_registrations
+  WHERE thesis_id = p_thesis_id
+  ORDER BY created_at DESC
+  LIMIT 1;
+
+  SELECT EXISTS (
+    SELECT 1 FROM public.thesis_supervisors
+    WHERE thesis_id = p_thesis_id AND supervisor_role = 'secondary' AND status = 'active'
+  ) INTO v_has_sec_sup;
+
+  SELECT pc.status INTO v_plag_status
+  FROM public.plagiarism_checks pc
+  WHERE pc.thesis_id = p_thesis_id
+  ORDER BY pc.created_at DESC
+  LIMIT 1;
+
+  FOR v_req IN
+    SELECT sr.*
+    FROM public.submission_requirements sr
+    WHERE sr.stage = 'defense_registration'
+      AND sr.is_active = TRUE
+      AND (sr.program_id IS NULL OR sr.program_id = COALESCE(v_thesis.program_id, v_profile.program_id))
+    ORDER BY sr.sort_order ASC, sr.created_at ASC
+  LOOP
+    SELECT * INTO v_manual
+    FROM public.defense_requirement_statuses drs
+    WHERE drs.thesis_id = p_thesis_id
+      AND drs.requirement_id = v_req.id
+    LIMIT 1;
+
+    v_eval_mode := 'verification';
+    v_status := COALESCE(v_manual.status, 'belum_terpenuhi');
+    v_detail := NULL;
+
+    IF v_req.rule_key = 'chapters_approved' THEN
+      v_eval_mode := 'system';
+      v_target_ch := COALESCE(NULLIF(TRIM(v_req.rule_value), '')::INTEGER, 5);
+      IF v_manual.status IN ('perlu_revisi', 'belum_terpenuhi') AND v_manual.verified_at IS NOT NULL THEN
+        v_status := v_manual.status;
+      ELSIF v_confirmed_ch >= v_target_ch THEN
+        v_status := 'terpenuhi';
+      ELSIF v_needs_rev_ch > 0 THEN
+        v_status := 'perlu_revisi';
+      ELSIF v_waiting_ch > 0 THEN
+        v_status := 'menunggu_verifikasi';
+      ELSE
+        v_status := 'belum_terpenuhi';
+      END IF;
+      v_detail := format('%s/%s Bab dikonfirmasi pembimbing', v_confirmed_ch, v_target_ch);
+
+    ELSIF v_req.rule_key = 'min_guidance' THEN
+      v_eval_mode := 'system';
+      v_target_sess := COALESCE(NULLIF(TRIM(v_req.rule_value), '')::INTEGER, v_program.min_guidance_sessions, 8);
+      IF v_manual.status IN ('perlu_revisi', 'belum_terpenuhi') AND v_manual.verified_at IS NOT NULL THEN
+        v_status := v_manual.status;
+      ELSIF v_completed_sess >= v_target_sess THEN
+        v_status := 'terpenuhi';
+      ELSIF (v_completed_sess + v_pending_sess) >= v_target_sess THEN
+        v_status := 'menunggu_verifikasi';
+      ELSE
+        v_status := 'belum_terpenuhi';
+      END IF;
+      v_detail := format('%s/%s sesi bimbingan selesai', v_completed_sess, v_target_sess);
+
+    ELSIF v_req.rule_key = 'min_sks' THEN
+      v_eval_mode := 'system';
+      v_target_sks := COALESCE(NULLIF(TRIM(v_req.rule_value), '')::INTEGER, v_program.min_sks, v_settings.default_min_sks, 110);
+      IF v_manual.status IN ('perlu_revisi', 'belum_terpenuhi') AND v_manual.verified_at IS NOT NULL THEN
+        v_status := v_manual.status;
+      ELSIF COALESCE(v_profile.completed_sks, 0) >= v_target_sks THEN
+        v_status := 'terpenuhi';
+      ELSE
+        v_status := 'belum_terpenuhi';
+      END IF;
+      v_detail := format('%s/%s SKS lulus tercatat', COALESCE(v_profile.completed_sks, 0), v_target_sks);
+
+    ELSIF v_req.rule_key = 'min_gpa' THEN
+      v_eval_mode := 'system';
+      v_target_gpa := COALESCE(NULLIF(TRIM(v_req.rule_value), '')::NUMERIC, v_program.min_gpa, v_settings.default_min_gpa, 2.75);
+      IF v_manual.status IN ('perlu_revisi', 'belum_terpenuhi') AND v_manual.verified_at IS NOT NULL THEN
+        v_status := v_manual.status;
+      ELSIF COALESCE(v_profile.gpa, 0) >= v_target_gpa THEN
+        v_status := 'terpenuhi';
+      ELSE
+        v_status := 'belum_terpenuhi';
+      END IF;
+      v_detail := format('IPK %s (minimal %s)', TO_CHAR(COALESCE(v_profile.gpa, 0), 'FM990.00'), TO_CHAR(v_target_gpa, 'FM990.00'));
+
+    ELSIF v_req.rule_key = 'supervisor_approval' THEN
+      v_eval_mode := 'system';
+      IF v_manual.status IN ('perlu_revisi', 'belum_terpenuhi') AND v_manual.verified_at IS NOT NULL THEN
+        v_status := v_manual.status;
+      ELSIF COALESCE(v_def_reg.supervisor_1_approved, FALSE)
+            AND (NOT v_has_sec_sup OR COALESCE(v_def_reg.supervisor_2_approved, FALSE)) THEN
+        v_status := 'terpenuhi';
+      ELSE
+        v_status := 'belum_terpenuhi';
+      END IF;
+      v_detail := CASE
+        WHEN v_status = 'terpenuhi' THEN 'Seluruh pembimbing aktif telah memberikan ACC Ujian TA'
+        WHEN COALESCE(v_def_reg.supervisor_1_approved, FALSE) AND v_has_sec_sup THEN 'Pembimbing 1 sudah ACC, menunggu ACC Pembimbing 2'
+        ELSE 'Menunggu ACC Ujian TA dari dosen pembimbing'
+      END;
+
+    ELSIF v_req.rule_key = 'plagiarism_approved' THEN
+      v_eval_mode := 'system';
+      IF v_manual.status IN ('perlu_revisi', 'belum_terpenuhi') AND v_manual.verified_at IS NOT NULL THEN
+        v_status := v_manual.status;
+      ELSIF v_plag_status = 'approved' THEN
+        v_status := 'terpenuhi';
+      ELSIF v_plag_status = 'pending_verification' THEN
+        v_status := 'menunggu_verifikasi';
+      ELSIF v_plag_status IN ('revision_required', 'rejected') THEN
+        v_status := 'perlu_revisi';
+      ELSE
+        v_status := 'belum_terpenuhi';
+      END IF;
+      v_detail := COALESCE('Status plagiasi: ' || v_plag_status, 'Belum ada pengajuan plagiasi');
+    END IF;
+
+    requirement_id := v_req.id;
+    title := v_req.title;
+    description := v_req.description;
+    requirement_type := v_req.requirement_type;
+    rule_key := v_req.rule_key;
+    rule_value := v_req.rule_value;
+    is_required := v_req.is_required;
+    sort_order := v_req.sort_order;
+    evaluation_mode := v_eval_mode;
+    status := v_status;
+    detail_text := v_detail;
+    student_note := v_manual.student_note;
+    verifier_notes := v_manual.verifier_notes;
+    verifier_role := v_manual.verifier_role;
+    verified_at := v_manual.verified_at;
+    requested_at := v_manual.requested_at;
+    RETURN NEXT;
+  END LOOP;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.get_student_defense_checklist(UUID, UUID) TO authenticated;
+
+-- Computes strict upload eligibility from all active REQUIRED defense_registration checklist items
+CREATE OR REPLACE FUNCTION public.is_defense_upload_eligible(
+  p_thesis_id UUID,
+  p_student_id UUID DEFAULT NULL
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_thesis public.thesis_submissions%ROWTYPE;
+BEGIN
+  IF p_thesis_id IS NULL THEN
+    RETURN FALSE;
+  END IF;
+
+  SELECT * INTO v_thesis FROM public.thesis_submissions WHERE id = p_thesis_id;
+  IF NOT FOUND OR v_thesis.status <> 'approved' THEN
+    RETURN FALSE;
+  END IF;
+
+  RETURN NOT EXISTS (
+    SELECT 1
+    FROM public.get_student_defense_checklist(p_thesis_id, COALESCE(p_student_id, v_thesis.student_id)) c
+    WHERE c.is_required = TRUE
+      AND c.status <> 'terpenuhi'
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.is_defense_upload_eligible(UUID, UUID) TO authenticated;
+
+-- Student submits a verification request for a manual/administrative checklist item (CANNOT mark terpenuhi)
+CREATE OR REPLACE FUNCTION public.request_defense_requirement_check(
+  p_thesis_id UUID,
+  p_requirement_id UUID,
+  p_note TEXT DEFAULT NULL,
+  p_document_id UUID DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_thesis public.thesis_submissions%ROWTYPE;
+  v_req public.submission_requirements%ROWTYPE;
+  v_profile public.profiles%ROWTYPE;
+  v_prev_status TEXT;
+  v_row public.defense_requirement_statuses%ROWTYPE;
+BEGIN
+  SELECT * INTO v_thesis FROM public.thesis_submissions WHERE id = p_thesis_id;
+  IF NOT FOUND OR v_thesis.student_id <> auth.uid() THEN
+    RAISE EXCEPTION 'Unauthorized: hanya mahasiswa pemilik tugas akhir yang dapat mengajukan verifikasi persyaratan.';
+  END IF;
+
+  SELECT * INTO v_req
+  FROM public.submission_requirements
+  WHERE id = p_requirement_id
+    AND stage = 'defense_registration'
+    AND is_active = TRUE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Persyaratan ujian tugas akhir tidak ditemukan atau tidak aktif.';
+  END IF;
+
+  IF v_req.rule_key IN ('chapters_approved', 'min_guidance', 'min_sks', 'min_gpa', 'supervisor_approval', 'plagiarism_approved') THEN
+    RAISE EXCEPTION 'Persyaratan sistem ini diperbarui otomatis oleh alur akademik dan tidak dapat diajukan manual.';
+  END IF;
+
+  SELECT * INTO v_profile FROM public.profiles WHERE id = auth.uid();
+
+  SELECT status INTO v_prev_status
+  FROM public.defense_requirement_statuses
+  WHERE thesis_id = p_thesis_id AND requirement_id = p_requirement_id;
+
+  INSERT INTO public.defense_requirement_statuses (
+    thesis_id, student_id, requirement_id, status, student_note, evidence_document_id, requested_at
+  ) VALUES (
+    p_thesis_id, auth.uid(), p_requirement_id, 'menunggu_verifikasi',
+    NULLIF(TRIM(COALESCE(p_note, '')), ''), p_document_id, NOW()
+  )
+  ON CONFLICT (thesis_id, requirement_id) DO UPDATE SET
+    status = 'menunggu_verifikasi',
+    student_note = COALESCE(NULLIF(TRIM(COALESCE(p_note, '')), ''), defense_requirement_statuses.student_note),
+    evidence_document_id = COALESCE(p_document_id, defense_requirement_statuses.evidence_document_id),
+    verifier_notes = CASE WHEN defense_requirement_statuses.status = 'perlu_revisi' THEN defense_requirement_statuses.verifier_notes ELSE NULL END,
+    requested_at = NOW()
+  RETURNING * INTO v_row;
+
+  INSERT INTO public.defense_checklist_logs (
+    checklist_id, thesis_id, student_id, requirement_id, previous_status, new_status,
+    changed_by, changed_by_name, changed_by_role, notes
+  ) VALUES (
+    v_row.id, p_thesis_id, auth.uid(), p_requirement_id, COALESCE(v_prev_status, 'belum_terpenuhi'), 'menunggu_verifikasi',
+    auth.uid(), COALESCE(v_profile.full_name, 'Mahasiswa'), COALESCE(v_profile.role_code, 'student'),
+    NULLIF(TRIM(COALESCE(p_note, '')), '')
+  );
+
+  RETURN jsonb_build_object(
+    'id', v_row.id,
+    'status', v_row.status,
+    'eligible', public.is_defense_upload_eligible(p_thesis_id, auth.uid())
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.request_defense_requirement_check(UUID, UUID, TEXT, UUID) TO authenticated;
+
+-- Authorized verifier (Admin / Superadmin / Assigned Supervisor) updates requirement status + audit log
+CREATE OR REPLACE FUNCTION public.verify_defense_requirement(
+  p_thesis_id UUID,
+  p_student_id UUID,
+  p_requirement_id UUID,
+  p_status TEXT,
+  p_notes TEXT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_caller public.profiles%ROWTYPE;
+  v_req public.submission_requirements%ROWTYPE;
+  v_prev_status TEXT;
+  v_row public.defense_requirement_statuses%ROWTYPE;
+  v_clean_notes TEXT := NULLIF(TRIM(COALESCE(p_notes, '')), '');
+  v_eligible BOOLEAN;
+BEGIN
+  SELECT * INTO v_caller FROM public.profiles WHERE id = auth.uid();
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Unauthorized: pengguna tidak ditemukan.';
+  END IF;
+
+  IF v_caller.role_code NOT IN ('super_admin', 'program_admin') AND NOT public.is_assigned_supervisor(p_thesis_id) THEN
+    RAISE EXCEPTION 'Unauthorized: hanya Administrator atau Dosen Pembimbing terkait yang berwenang memverifikasi persyaratan ujian.';
+  END IF;
+
+  IF p_status NOT IN ('belum_terpenuhi', 'menunggu_verifikasi', 'perlu_revisi', 'terpenuhi') THEN
+    RAISE EXCEPTION 'Status verifikasi tidak valid: %', p_status;
+  END IF;
+
+  IF p_status = 'perlu_revisi' AND v_clean_notes IS NULL THEN
+    RAISE EXCEPTION 'Catatan perbaikan wajib diisi saat menandai persyaratan Perlu Revisi.';
+  END IF;
+
+  SELECT * INTO v_req FROM public.submission_requirements WHERE id = p_requirement_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Persyaratan tidak ditemukan.';
+  END IF;
+
+  SELECT status INTO v_prev_status
+  FROM public.defense_requirement_statuses
+  WHERE thesis_id = p_thesis_id AND requirement_id = p_requirement_id;
+
+  INSERT INTO public.defense_requirement_statuses (
+    thesis_id, student_id, requirement_id, status, verifier_id, verifier_role, verifier_notes, verified_at
+  ) VALUES (
+    p_thesis_id, p_student_id, p_requirement_id, p_status,
+    v_caller.id, v_caller.role_code, v_clean_notes, NOW()
+  )
+  ON CONFLICT (thesis_id, requirement_id) DO UPDATE SET
+    status = EXCLUDED.status,
+    verifier_id = EXCLUDED.verifier_id,
+    verifier_role = EXCLUDED.verifier_role,
+    verifier_notes = EXCLUDED.verifier_notes,
+    verified_at = NOW()
+  RETURNING * INTO v_row;
+
+  INSERT INTO public.defense_checklist_logs (
+    checklist_id, thesis_id, student_id, requirement_id, previous_status, new_status,
+    changed_by, changed_by_name, changed_by_role, notes
+  ) VALUES (
+    v_row.id, p_thesis_id, p_student_id, p_requirement_id, COALESCE(v_prev_status, 'belum_terpenuhi'), p_status,
+    v_caller.id, v_caller.full_name, v_caller.role_code, v_clean_notes
+  );
+
+  -- Notify student directly about checklist status update
+  INSERT INTO public.notifications (
+    user_id, title, message, category, entity_type, entity_id,
+    actor_id, actor_name, actor_role, source_category, target_page
+  ) VALUES (
+    p_student_id,
+    CASE p_status
+      WHEN 'terpenuhi' THEN 'Persyaratan Ujian Terpenuhi: ' || v_req.title
+      WHEN 'perlu_revisi' THEN 'Persyaratan Ujian Perlu Revisi: ' || v_req.title
+      ELSE 'Status Persyaratan Ujian Diperbarui: ' || v_req.title
+    END,
+    COALESCE(v_clean_notes, v_caller.full_name || ' memperbarui status checklist "' || v_req.title || '" menjadi ' || REPLACE(p_status, '_', ' ') || '.'),
+    'defense',
+    'defense_requirement_statuses',
+    v_row.id,
+    v_caller.id,
+    v_caller.full_name,
+    v_caller.role_code,
+    CASE v_caller.role_code
+      WHEN 'supervisor' THEN 'dosen_pembimbing'
+      WHEN 'examiner' THEN 'dosen_penguji'
+      ELSE 'sistem'
+    END,
+    'defense'
+  );
+
+  v_eligible := public.is_defense_upload_eligible(p_thesis_id, p_student_id);
+
+  RETURN jsonb_build_object(
+    'id', v_row.id,
+    'status', v_row.status,
+    'eligible', v_eligible
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.verify_defense_requirement(UUID, UUID, UUID, TEXT, TEXT) TO authenticated;
+
+-- Backend guard: prevent uploading full_thesis / defense_document when checklist is incomplete
+CREATE OR REPLACE FUNCTION public.enforce_defense_upload_checklist()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF NEW.category IN ('full_thesis', 'defense_document') THEN
+    IF current_user NOT IN ('postgres', 'supabase_admin', 'service_role') AND NOT public.is_program_admin() THEN
+      IF NEW.thesis_id IS NULL OR NOT public.is_defense_upload_eligible(NEW.thesis_id, NEW.student_id) THEN
+        RAISE EXCEPTION 'Fitur unggah berkas sidang akhir belum tersedia. Silakan lengkapi seluruh Checklist Persyaratan Ujian Tugas Akhir terlebih dahulu.';
+      END IF;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_defense_upload_checklist ON public.thesis_documents;
+CREATE TRIGGER trg_enforce_defense_upload_checklist
+  BEFORE INSERT ON public.thesis_documents
+  FOR EACH ROW EXECUTE FUNCTION public.enforce_defense_upload_checklist();
+
+-- Backend guard: prevent submitting defense_registrations or forging supervisor/admin fields
+CREATE OR REPLACE FUNCTION public.enforce_defense_registration_checklist()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF current_user NOT IN ('postgres', 'supabase_admin', 'service_role') AND NOT public.is_program_admin() THEN
+    -- Prevent students from approving their own registration or forging supervisor flags
+    IF auth.uid() = NEW.student_id THEN
+      IF NEW.status NOT IN ('draft', 'submitted') THEN
+        RAISE EXCEPTION 'Unauthorized: mahasiswa hanya dapat menyimpan draft atau mengirim pendaftaran ujian TA.';
+      END IF;
+      IF TG_OP = 'INSERT' THEN
+        NEW.supervisor_1_approved := FALSE;
+        NEW.supervisor_2_approved := FALSE;
+      ELSE
+        NEW.supervisor_1_approved := OLD.supervisor_1_approved;
+        NEW.supervisor_2_approved := OLD.supervisor_2_approved;
+      END IF;
+    END IF;
+
+    IF NEW.status IN ('submitted', 'verification', 'approved', 'scheduled', 'completed') THEN
+      IF NOT public.is_defense_upload_eligible(NEW.thesis_id, NEW.student_id) THEN
+        RAISE EXCEPTION 'Fitur unggah berkas sidang akhir belum tersedia. Silakan lengkapi seluruh Checklist Persyaratan Ujian Tugas Akhir terlebih dahulu.';
+      END IF;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_defense_registration_checklist ON public.defense_registrations;
+CREATE TRIGGER trg_enforce_defense_registration_checklist
+  BEFORE INSERT OR UPDATE ON public.defense_registrations
+  FOR EACH ROW EXECUTE FUNCTION public.enforce_defense_registration_checklist();
+
+-- Unified helper: send notification to all active Superadmins without duplicates or self-spam
+CREATE OR REPLACE FUNCTION public.notify_superadmins(
+  p_actor_id UUID,
+  p_actor_name TEXT,
+  p_actor_role TEXT,
+  p_source_category TEXT,
+  p_title TEXT,
+  p_message TEXT,
+  p_category TEXT,
+  p_entity_type TEXT,
+  p_entity_id UUID,
+  p_target_page TEXT DEFAULT NULL
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_admin RECORD;
+  v_resolved_name TEXT := NULLIF(TRIM(COALESCE(p_actor_name, '')), '');
+  v_resolved_role TEXT := NULLIF(TRIM(COALESCE(p_actor_role, '')), '');
+  v_cat TEXT := CASE
+    WHEN p_source_category IN ('mahasiswa', 'dosen_pembimbing', 'dosen_penguji', 'sistem') THEN p_source_category
+    ELSE 'sistem'
+  END;
+BEGIN
+  IF p_actor_id IS NOT NULL AND (v_resolved_name IS NULL OR v_resolved_role IS NULL) THEN
+    SELECT full_name, role_code INTO v_resolved_name, v_resolved_role
+    FROM public.profiles
+    WHERE id = p_actor_id;
+  END IF;
+
+  FOR v_admin IN
+    SELECT id FROM public.profiles
+    WHERE role_code = 'super_admin' AND is_active = TRUE
+  LOOP
+    IF p_actor_id IS NOT NULL AND v_admin.id = p_actor_id AND v_resolved_role = 'super_admin' THEN
+      CONTINUE;
+    END IF;
+
+    INSERT INTO public.notifications (
+      user_id, title, message, category, entity_type, entity_id,
+      actor_id, actor_name, actor_role, source_category, target_page
+    ) VALUES (
+      v_admin.id,
+      p_title,
+      p_message,
+      COALESCE(p_category, 'general'),
+      p_entity_type,
+      p_entity_id,
+      p_actor_id,
+      COALESCE(v_resolved_name, 'Pengguna Sistem'),
+      COALESCE(v_resolved_role, 'student'),
+      v_cat,
+      p_target_page
+    );
+  END LOOP;
+END;
+$$;
+
+-- RPC for Examiner document views so Superadmin gets notified when Examiner inspects student documents
+CREATE OR REPLACE FUNCTION public.log_examiner_document_view(
+  p_thesis_id UUID,
+  p_document_id UUID,
+  p_document_title TEXT DEFAULT NULL
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_examiner public.profiles%ROWTYPE;
+  v_student_name TEXT;
+  v_doc_title TEXT;
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RETURN;
+  END IF;
+
+  SELECT * INTO v_examiner FROM public.profiles WHERE id = auth.uid();
+  IF NOT FOUND OR v_examiner.role_code NOT IN ('examiner', 'supervisor') THEN
+    RETURN;
+  END IF;
+
+  IF NOT public.is_assigned_examiner(p_thesis_id) THEN
+    RETURN;
+  END IF;
+
+  SELECT p.full_name INTO v_student_name
+  FROM public.thesis_submissions ts
+  JOIN public.profiles p ON p.id = ts.student_id
+  WHERE ts.id = p_thesis_id;
+
+  SELECT COALESCE(NULLIF(TRIM(p_document_title), ''), td.title, 'Naskah Tugas Akhir')
+  INTO v_doc_title
+  FROM public.thesis_documents td
+  WHERE td.id = p_document_id;
+
+  INSERT INTO public.activity_logs (user_id, actor_name, actor_role, action, entity, entity_id, metadata)
+  VALUES (
+    v_examiner.id,
+    v_examiner.full_name,
+    v_examiner.role_code,
+    'examiner_view_document',
+    'thesis_documents',
+    p_document_id,
+    jsonb_build_object('thesis_id', p_thesis_id, 'document_title', COALESCE(v_doc_title, p_document_title))
+  );
+
+  PERFORM public.notify_superadmins(
+    v_examiner.id,
+    v_examiner.full_name,
+    v_examiner.role_code,
+    'dosen_penguji',
+    'Penguji Membuka Dokumen Mahasiswa',
+    format('%s membuka "%s" milik mahasiswa %s.', v_examiner.full_name, COALESCE(v_doc_title, 'Naskah TA'), COALESCE(v_student_name, 'Mahasiswa')),
+    'examination',
+    'thesis_documents',
+    p_document_id,
+    'examiners'
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.log_examiner_document_view(UUID, UUID, TEXT) TO authenticated;
+
+-- Trigger 1: thesis_submissions -> Superadmin
+CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_thesis()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_student public.profiles%ROWTYPE;
+  v_reviewer public.profiles%ROWTYPE;
+BEGIN
+  SELECT * INTO v_student FROM public.profiles WHERE id = NEW.student_id;
+
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status = 'submitted' THEN
+      PERFORM public.notify_superadmins(
+        NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+        'Pengajuan Judul Tugas Akhir Baru',
+        format('%s (%s) mengajukan judul TA: "%s".', COALESCE(v_student.full_name, 'Mahasiswa'), COALESCE(v_student.nim_nip, '-'), NEW.title),
+        'submission', 'thesis_submissions', NEW.id, 'submissions'
+      );
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    IF NEW.status = 'submitted' THEN
+      PERFORM public.notify_superadmins(
+        NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+        CASE WHEN OLD.status = 'revision_required' THEN 'Pengajuan Ulang Revisi Judul TA' ELSE 'Pengajuan Judul Tugas Akhir Dikirim' END,
+        format('%s mengirimkan pengajuan judul "%s".', COALESCE(v_student.full_name, 'Mahasiswa'), NEW.title),
+        'submission', 'thesis_submissions', NEW.id, 'submissions'
+      );
+    ELSIF NEW.status IN ('approved', 'rejected', 'revision_required', 'under_review') THEN
+      IF NEW.reviewed_by IS NOT NULL THEN
+        SELECT * INTO v_reviewer FROM public.profiles WHERE id = NEW.reviewed_by;
+      END IF;
+      PERFORM public.notify_superadmins(
+        COALESCE(NEW.reviewed_by, NEW.student_id),
+        COALESCE(v_reviewer.full_name, v_student.full_name),
+        COALESCE(v_reviewer.role_code, 'student'),
+        CASE WHEN v_reviewer.role_code = 'supervisor' THEN 'dosen_pembimbing' ELSE 'mahasiswa' END,
+        'Status Pengajuan Judul: ' || UPPER(REPLACE(NEW.status, '_', ' ')),
+        format('Judul "%s" milik %s berstatus %s.', NEW.title, COALESCE(v_student.full_name, 'Mahasiswa'), REPLACE(NEW.status, '_', ' ')),
+        'submission', 'thesis_submissions', NEW.id, 'submissions'
+      );
+    END IF;
+  ELSIF NEW.current_stage IS DISTINCT FROM OLD.current_stage AND NEW.current_stage = 'completed' THEN
+    PERFORM public.notify_superadmins(
+      NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+      'Tahapan Tugas Akhir Selesai',
+      format('%s telah menyelesaikan seluruh tahapan Tugas Akhir.', COALESCE(v_student.full_name, 'Mahasiswa')),
+      'graduation', 'thesis_submissions', NEW.id, 'admin-yudisium'
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_superadmin_thesis ON public.thesis_submissions;
+CREATE TRIGGER trg_notify_superadmin_thesis
+  AFTER INSERT OR UPDATE ON public.thesis_submissions
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_thesis();
+
+-- Trigger 2: thesis_documents -> Superadmin (non-chapter documents; chapters handled by thesis_progress trigger)
+CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_documents()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_student public.profiles%ROWTYPE;
+  v_actor public.profiles%ROWTYPE;
+BEGIN
+  IF NEW.category IN ('chapter_1', 'chapter_2', 'chapter_3', 'chapter_4', 'chapter_5') THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT * INTO v_student FROM public.profiles WHERE id = NEW.student_id;
+  SELECT * INTO v_actor FROM public.profiles WHERE id = COALESCE(NEW.uploaded_by, NEW.student_id);
+
+  IF TG_OP = 'INSERT' THEN
+    IF COALESCE(v_actor.role_code, 'student') = 'student' THEN
+      PERFORM public.notify_superadmins(
+        NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+        CASE WHEN NEW.version_number > 1 THEN 'Mengirimkan Revisi Dokumen TA' ELSE 'Mengunggah Dokumen Tugas Akhir' END,
+        format('%s mengunggah %s (%s · v%s).', COALESCE(v_student.full_name, 'Mahasiswa'), NEW.title, NEW.category, NEW.version_number),
+        'document', 'thesis_documents', NEW.id,
+        CASE
+          WHEN NEW.category IN ('full_thesis', 'defense_document') THEN 'admin-defense'
+          WHEN NEW.category = 'plagiarism_report' THEN 'admin-plagiarism'
+          WHEN NEW.category = 'graduation_document' THEN 'admin-yudisium'
+          WHEN NEW.category = 'thesis_revision' THEN 'examiners'
+          ELSE 'document-verification'
+        END
+      );
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF NEW.status IS DISTINCT FROM OLD.status AND NEW.status IN ('approved', 'rejected', 'revision_required') THEN
+    PERFORM public.notify_superadmins(
+      COALESCE(auth.uid(), NEW.student_id),
+      COALESCE((SELECT full_name FROM public.profiles WHERE id = auth.uid()), v_student.full_name),
+      COALESCE((SELECT role_code FROM public.profiles WHERE id = auth.uid()), 'student'),
+      CASE (SELECT role_code FROM public.profiles WHERE id = auth.uid())
+        WHEN 'supervisor' THEN 'dosen_pembimbing'
+        WHEN 'examiner' THEN 'dosen_penguji'
+        ELSE 'mahasiswa'
+      END,
+      'Status Dokumen: ' || UPPER(REPLACE(NEW.status, '_', ' ')),
+      format('Dokumen "%s" milik %s diperbarui menjadi %s.', NEW.title, COALESCE(v_student.full_name, 'Mahasiswa'), REPLACE(NEW.status, '_', ' ')),
+      'document', 'thesis_documents', NEW.id, 'document-verification'
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_superadmin_documents ON public.thesis_documents;
+CREATE TRIGGER trg_notify_superadmin_documents
+  AFTER INSERT OR UPDATE ON public.thesis_documents
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_documents();
+
+-- Trigger 3: thesis_progress (BAB I–V upload, revision, supervisor feedback & confirmation) -> Superadmin
+CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_progress()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_student public.profiles%ROWTYPE;
+  v_reviewer public.profiles%ROWTYPE;
+  v_actor_id UUID;
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT * INTO v_student FROM public.profiles WHERE id = NEW.student_id;
+
+  IF NEW.status = 'waiting_review' AND (OLD.status IS DISTINCT FROM 'waiting_review' OR NEW.submitted_at IS DISTINCT FROM OLD.submitted_at) THEN
+    PERFORM public.notify_superadmins(
+      NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+      CASE WHEN COALESCE(NEW.revision_count, 0) > 0 OR OLD.status = 'needs_revision'
+        THEN format('Mengirimkan Revisi %s', NEW.chapter_title)
+        ELSE format('Mengunggah %s', NEW.chapter_title)
+      END,
+      format('%s (%s) mengunggah dokumen %s untuk pemeriksaan dosen pembimbing.', COALESCE(v_student.full_name, 'Mahasiswa'), COALESCE(v_student.nim_nip, '-'), NEW.chapter_title),
+      'chapter_progress', 'thesis_progress', NEW.id, 'submissions'
+    );
+  ELSIF NEW.status IS DISTINCT FROM OLD.status AND NEW.status IN ('needs_revision', 'waiting_confirmation', 'confirmed', 'approved') THEN
+    v_actor_id := COALESCE(NEW.approved_by, NEW.reviewer_id, auth.uid());
+    IF v_actor_id IS NOT NULL THEN
+      SELECT * INTO v_reviewer FROM public.profiles WHERE id = v_actor_id;
+    END IF;
+    PERFORM public.notify_superadmins(
+      COALESCE(v_reviewer.id, NEW.student_id),
+      COALESCE(v_reviewer.full_name, 'Dosen Pembimbing'),
+      COALESCE(v_reviewer.role_code, 'supervisor'),
+      CASE WHEN COALESCE(v_reviewer.role_code, 'supervisor') = 'supervisor' THEN 'dosen_pembimbing' ELSE 'sistem' END,
+      CASE
+        WHEN NEW.status IN ('confirmed', 'approved') THEN format('Konfirmasi Selesai: %s', NEW.chapter_title)
+        WHEN NEW.status = 'needs_revision' THEN format('Permintaan Revisi: %s', NEW.chapter_title)
+        ELSE format('Pembaruan Status: %s', NEW.chapter_title)
+      END,
+      format('%s memperbarui %s milik %s menjadi %s.%s',
+        COALESCE(v_reviewer.full_name, 'Dosen Pembimbing'),
+        NEW.chapter_title,
+        COALESCE(v_student.full_name, 'Mahasiswa'),
+        REPLACE(NEW.status, '_', ' '),
+        CASE WHEN NULLIF(TRIM(COALESCE(NEW.feedback, '')), '') IS NOT NULL THEN ' Catatan: ' || LEFT(TRIM(NEW.feedback), 140) ELSE '' END
+      ),
+      'chapter_progress', 'thesis_progress', NEW.id, 'submissions'
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_superadmin_progress ON public.thesis_progress;
+CREATE TRIGGER trg_notify_superadmin_progress
+  AFTER INSERT OR UPDATE ON public.thesis_progress
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_progress();
+
+-- Trigger 4: supervision_sessions (Guidance requests & supervisor responses) -> Superadmin
+CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_guidance()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_student public.profiles%ROWTYPE;
+  v_lecturer public.profiles%ROWTYPE;
+BEGIN
+  SELECT * INTO v_student FROM public.profiles WHERE id = NEW.student_id;
+  SELECT * INTO v_lecturer FROM public.profiles WHERE id = NEW.lecturer_id;
+
+  IF TG_OP = 'INSERT' THEN
+    PERFORM public.notify_superadmins(
+      NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+      'Permohonan Sesi Bimbingan Baru',
+      format('%s mengajukan bimbingan "%s" kepada %s (%s).', COALESCE(v_student.full_name, 'Mahasiswa'), NEW.topic, COALESCE(v_lecturer.full_name, 'Pembimbing'), NEW.scheduled_date),
+      'guidance', 'supervision_sessions', NEW.id, 'admin-guidance'
+    );
+    RETURN NEW;
+  END IF;
+
+  IF NEW.status IS DISTINCT FROM OLD.status AND NEW.status IN ('scheduled', 'rescheduled', 'completed', 'rejected') THEN
+    PERFORM public.notify_superadmins(
+      NEW.lecturer_id, v_lecturer.full_name, COALESCE(v_lecturer.role_code, 'supervisor'), 'dosen_pembimbing',
+      'Pembimbing Memperbarui Bimbingan: ' || UPPER(REPLACE(NEW.status, '_', ' ')),
+      format('%s mengubah status bimbingan "%s" (%s) menjadi %s.', COALESCE(v_lecturer.full_name, 'Dosen Pembimbing'), NEW.topic, COALESCE(v_student.full_name, 'Mahasiswa'), NEW.status),
+      'guidance', 'supervision_sessions', NEW.id, 'admin-guidance'
+    );
+  ELSIF NEW.revision_history IS DISTINCT FROM OLD.revision_history AND NEW.status = 'requested' THEN
+    PERFORM public.notify_superadmins(
+      NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+      'Mahasiswa Memperbarui Catatan Bimbingan',
+      format('%s mengirim pembaruan/revisi sesi bimbingan "%s".', COALESCE(v_student.full_name, 'Mahasiswa'), NEW.topic),
+      'guidance', 'supervision_sessions', NEW.id, 'admin-guidance'
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_superadmin_guidance ON public.supervision_sessions;
+CREATE TRIGGER trg_notify_superadmin_guidance
+  AFTER INSERT OR UPDATE ON public.supervision_sessions
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_guidance();
+
+-- Trigger 5: defense_registrations (Submit, update docs, supervisor ACC, status decision) -> Superadmin
+CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_defense()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_student public.profiles%ROWTYPE;
+  v_actor public.profiles%ROWTYPE;
+BEGIN
+  SELECT * INTO v_student FROM public.profiles WHERE id = NEW.student_id;
+
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status = 'submitted' THEN
+      PERFORM public.notify_superadmins(
+        NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+        'Pendaftaran Ujian Tugas Akhir Dikirim',
+        format('%s (%s) mengirimkan berkas pendaftaran Sidang Akhir.', COALESCE(v_student.full_name, 'Mahasiswa'), COALESCE(v_student.nim_nip, '-')),
+        'defense', 'defense_registrations', NEW.id, 'admin-defense'
+      );
+    ELSIF NEW.supervisor_1_approved OR NEW.supervisor_2_approved THEN
+      SELECT * INTO v_actor FROM public.profiles WHERE id = auth.uid();
+      PERFORM public.notify_superadmins(
+        COALESCE(v_actor.id, auth.uid()), COALESCE(v_actor.full_name, 'Dosen Pembimbing'), COALESCE(v_actor.role_code, 'supervisor'), 'dosen_pembimbing',
+        'ACC Kesiapan Ujian TA oleh Pembimbing',
+        format('%s memberikan persetujuan kesiapan Ujian Tugas Akhir untuk %s.', COALESCE(v_actor.full_name, 'Dosen Pembimbing'), COALESCE(v_student.full_name, 'Mahasiswa')),
+        'defense', 'defense_registrations', NEW.id, 'admin-defense'
+      );
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF (NEW.supervisor_1_approved IS TRUE AND OLD.supervisor_1_approved IS FALSE)
+     OR (NEW.supervisor_2_approved IS TRUE AND OLD.supervisor_2_approved IS FALSE) THEN
+    SELECT * INTO v_actor FROM public.profiles WHERE id = auth.uid();
+    PERFORM public.notify_superadmins(
+      COALESCE(v_actor.id, auth.uid()), COALESCE(v_actor.full_name, 'Dosen Pembimbing'), COALESCE(v_actor.role_code, 'supervisor'), 'dosen_pembimbing',
+      'ACC Kesiapan Ujian TA oleh Pembimbing',
+      format('%s memberikan persetujuan kesiapan Ujian Tugas Akhir untuk %s.', COALESCE(v_actor.full_name, 'Dosen Pembimbing'), COALESCE(v_student.full_name, 'Mahasiswa')),
+      'defense', 'defense_registrations', NEW.id, 'admin-defense'
+    );
+  END IF;
+
+  IF NEW.status = 'submitted' AND (OLD.status IS DISTINCT FROM 'submitted' OR NEW.full_thesis_document_id IS DISTINCT FROM OLD.full_thesis_document_id OR NEW.supporting_document_id IS DISTINCT FROM OLD.supporting_document_id) THEN
+    PERFORM public.notify_superadmins(
+      NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+      CASE WHEN OLD.status IN ('revision_required', 'rejected') THEN 'Pembaruan Berkas Pendaftaran Sidang Akhir' ELSE 'Berkas Pendaftaran Sidang Akhir Dikirim' END,
+      format('%s (%s) mengirim atau memperbarui berkas pendaftaran Sidang Akhir.', COALESCE(v_student.full_name, 'Mahasiswa'), COALESCE(v_student.nim_nip, '-')),
+      'defense', 'defense_registrations', NEW.id, 'admin-defense'
+    );
+  ELSIF NEW.status IS DISTINCT FROM OLD.status AND NEW.status IN ('approved', 'rejected', 'revision_required', 'scheduled', 'completed') THEN
+    SELECT * INTO v_actor FROM public.profiles WHERE id = COALESCE(NEW.verified_by, auth.uid());
+    PERFORM public.notify_superadmins(
+      COALESCE(v_actor.id, NEW.student_id),
+      COALESCE(v_actor.full_name, v_student.full_name),
+      COALESCE(v_actor.role_code, 'student'),
+      'mahasiswa',
+      'Status Pendaftaran Ujian TA: ' || UPPER(REPLACE(NEW.status, '_', ' ')),
+      format('Pendaftaran Ujian TA %s berstatus %s.', COALESCE(v_student.full_name, 'Mahasiswa'), REPLACE(NEW.status, '_', ' ')),
+      'defense', 'defense_registrations', NEW.id, 'admin-defense'
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_superadmin_defense ON public.defense_registrations;
+CREATE TRIGGER trg_notify_superadmin_defense
+  AFTER INSERT OR UPDATE ON public.defense_registrations
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_defense();
+
+-- Trigger 6: defense_requirement_statuses (Checklist updates) -> Superadmin
+CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_checklist()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_student public.profiles%ROWTYPE;
+  v_req public.submission_requirements%ROWTYPE;
+  v_verifier public.profiles%ROWTYPE;
+BEGIN
+  SELECT * INTO v_student FROM public.profiles WHERE id = NEW.student_id;
+  SELECT * INTO v_req FROM public.submission_requirements WHERE id = NEW.requirement_id;
+
+  IF NEW.status = 'menunggu_verifikasi' AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM 'menunggu_verifikasi' OR NEW.requested_at IS DISTINCT FROM OLD.requested_at) THEN
+    PERFORM public.notify_superadmins(
+      NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+      'Permintaan Verifikasi Checklist Ujian TA',
+      format('%s mengajukan pemeriksaan persyaratan "%s".', COALESCE(v_student.full_name, 'Mahasiswa'), COALESCE(v_req.title, 'Persyaratan Ujian')),
+      'defense', 'defense_requirement_statuses', NEW.id, 'admin-defense'
+    );
+  ELSIF NEW.status IN ('terpenuhi', 'perlu_revisi', 'belum_terpenuhi') AND (TG_OP = 'UPDATE' AND OLD.status IS DISTINCT FROM NEW.status) THEN
+    IF NEW.verifier_id IS NOT NULL THEN
+      SELECT * INTO v_verifier FROM public.profiles WHERE id = NEW.verifier_id;
+    END IF;
+    PERFORM public.notify_superadmins(
+      COALESCE(v_verifier.id, NEW.student_id),
+      COALESCE(v_verifier.full_name, v_student.full_name),
+      COALESCE(v_verifier.role_code, 'student'),
+      CASE WHEN v_verifier.role_code = 'supervisor' THEN 'dosen_pembimbing' ELSE 'mahasiswa' END,
+      'Checklist Ujian TA: ' || UPPER(REPLACE(NEW.status, '_', ' ')),
+      format('Persyaratan "%s" milik %s berstatus %s.', COALESCE(v_req.title, 'Checklist'), COALESCE(v_student.full_name, 'Mahasiswa'), REPLACE(NEW.status, '_', ' ')),
+      'defense', 'defense_requirement_statuses', NEW.id, 'admin-defense'
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_superadmin_checklist ON public.defense_requirement_statuses;
+CREATE TRIGGER trg_notify_superadmin_checklist
+  AFTER INSERT OR UPDATE ON public.defense_requirement_statuses
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_checklist();
+
+-- Trigger 7: examiner_assignments (Examiner assigned & approval/revision notes) -> Superadmin
+CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_examiner()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_lecturer public.profiles%ROWTYPE;
+  v_student_name TEXT;
+BEGIN
+  SELECT * INTO v_lecturer FROM public.profiles WHERE id = NEW.lecturer_id;
+  SELECT p.full_name INTO v_student_name
+  FROM public.thesis_submissions ts
+  JOIN public.profiles p ON p.id = ts.student_id
+  WHERE ts.id = NEW.thesis_id;
+
+  IF TG_OP = 'INSERT' THEN
+    PERFORM public.notify_superadmins(
+      NEW.lecturer_id, v_lecturer.full_name, COALESCE(v_lecturer.role_code, 'examiner'), 'dosen_penguji',
+      'Penugasan Dewan Penguji Ujian TA',
+      format('%s ditugaskan sebagai %s untuk ujian %s.', COALESCE(v_lecturer.full_name, 'Dosen Penguji'), REPLACE(NEW.examiner_role, '_', ' '), COALESCE(v_student_name, 'Mahasiswa')),
+      'examination', 'examiner_assignments', NEW.id, 'examiners'
+    );
+    RETURN NEW;
+  END IF;
+
+  IF NEW.approval_status IS DISTINCT FROM OLD.approval_status OR NEW.revision_notes IS DISTINCT FROM OLD.revision_notes THEN
+    PERFORM public.notify_superadmins(
+      NEW.lecturer_id, v_lecturer.full_name, COALESCE(v_lecturer.role_code, 'examiner'), 'dosen_penguji',
+      CASE
+        WHEN NEW.approval_status = 'revision_required' THEN 'Penguji Mengirim Catatan Revisi Ujian'
+        WHEN NEW.approval_status = 'approved' THEN 'Penguji Menyetujui Hasil Ujian TA'
+        ELSE 'Pembaruan Evaluasi Penguji'
+      END,
+      format('%s memperbarui evaluasi ujian %s (%s).', COALESCE(v_lecturer.full_name, 'Dosen Penguji'), COALESCE(v_student_name, 'Mahasiswa'), REPLACE(NEW.approval_status, '_', ' ')),
+      'examination', 'examiner_assignments', NEW.id, 'examiners'
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_superadmin_examiner ON public.examiner_assignments;
+CREATE TRIGGER trg_notify_superadmin_examiner
+  AFTER INSERT OR UPDATE ON public.examiner_assignments
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_examiner();
+
+-- Trigger 8: exam_scores (Examiner score input, update, finalization) -> Superadmin
+CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_scores()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_examiner public.profiles%ROWTYPE;
+  v_student_name TEXT;
+BEGIN
+  SELECT * INTO v_examiner FROM public.profiles WHERE id = NEW.examiner_id;
+  SELECT p.full_name INTO v_student_name
+  FROM public.thesis_submissions ts
+  JOIN public.profiles p ON p.id = ts.student_id
+  WHERE ts.id = NEW.thesis_id;
+
+  IF TG_OP = 'INSERT' THEN
+    PERFORM public.notify_superadmins(
+      NEW.examiner_id, v_examiner.full_name, COALESCE(v_examiner.role_code, 'examiner'), 'dosen_penguji',
+      'Penguji Menginput Nilai Ujian TA',
+      format('%s menginput nilai Ujian TA untuk %s (Skor terbobot: %s).', COALESCE(v_examiner.full_name, 'Dosen Penguji'), COALESCE(v_student_name, 'Mahasiswa'), NEW.weighted_total),
+      'score', 'exam_scores', NEW.id, 'scores'
+    );
+  ELSIF NEW.weighted_total IS DISTINCT FROM OLD.weighted_total OR NEW.is_finalized IS DISTINCT FROM OLD.is_finalized OR NEW.evaluation_notes IS DISTINCT FROM OLD.evaluation_notes THEN
+    PERFORM public.notify_superadmins(
+      NEW.examiner_id, v_examiner.full_name, COALESCE(v_examiner.role_code, 'examiner'), 'dosen_penguji',
+      CASE WHEN NEW.is_finalized AND NOT OLD.is_finalized THEN 'Penguji Memfinalisasi Nilai Ujian TA' ELSE 'Penguji Memperbarui Nilai Ujian TA' END,
+      format('%s memperbarui nilai Ujian TA %s menjadi %s.', COALESCE(v_examiner.full_name, 'Dosen Penguji'), COALESCE(v_student_name, 'Mahasiswa'), NEW.weighted_total),
+      'score', 'exam_scores', NEW.id, 'scores'
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_superadmin_scores ON public.exam_scores;
+CREATE TRIGGER trg_notify_superadmin_scores
+  AFTER INSERT OR UPDATE ON public.exam_scores
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_scores();
+
+-- Trigger 9: thesis_revisions (Student sends revision / Examiner approves or requests revision) -> Superadmin
+CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_revisions()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_student public.profiles%ROWTYPE;
+  v_examiner public.profiles%ROWTYPE;
+BEGIN
+  SELECT * INTO v_student FROM public.profiles WHERE id = NEW.student_id;
+
+  IF NEW.status = 'submitted' AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM 'submitted' OR NEW.document_id IS DISTINCT FROM OLD.document_id) THEN
+    PERFORM public.notify_superadmins(
+      NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+      'Mahasiswa Mengirim Dokumen Revisi TA',
+      format('%s mengunggah dokumen revisi pasca-ujian untuk diverifikasi Dewan Penguji.', COALESCE(v_student.full_name, 'Mahasiswa')),
+      'thesis_revision', 'thesis_revisions', NEW.id, 'examiners'
+    );
+  ELSIF NEW.status IN ('needs_revision', 'approved') AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM NEW.status OR NEW.examiner_notes IS DISTINCT FROM OLD.examiner_notes) THEN
+    IF NEW.reviewed_by IS NOT NULL THEN
+      SELECT * INTO v_examiner FROM public.profiles WHERE id = NEW.reviewed_by;
+    END IF;
+    PERFORM public.notify_superadmins(
+      COALESCE(v_examiner.id, NEW.reviewed_by, auth.uid()),
+      COALESCE(v_examiner.full_name, 'Dosen Penguji'),
+      COALESCE(v_examiner.role_code, 'examiner'),
+      'dosen_penguji',
+      CASE WHEN NEW.status = 'approved' THEN 'Penguji Menyetujui Revisi TA' ELSE 'Penguji Meminta Revisi Tambahan TA' END,
+      format('%s memberikan status %s pada revisi TA %s.', COALESCE(v_examiner.full_name, 'Dosen Penguji'), REPLACE(NEW.status, '_', ' '), COALESCE(v_student.full_name, 'Mahasiswa')),
+      'thesis_revision', 'thesis_revisions', NEW.id, 'examiners'
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_superadmin_revisions ON public.thesis_revisions;
+CREATE TRIGGER trg_notify_superadmin_revisions
+  AFTER INSERT OR UPDATE ON public.thesis_revisions
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_revisions();
+
+-- Trigger 10: plagiarism_checks -> Superadmin
+CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_plagiarism()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_student public.profiles%ROWTYPE;
+BEGIN
+  SELECT * INTO v_student FROM public.profiles WHERE id = NEW.student_id;
+
+  IF NEW.status = 'pending_verification' AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM 'pending_verification' OR NEW.document_id IS DISTINCT FROM OLD.document_id) THEN
+    PERFORM public.notify_superadmins(
+      NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+      'Pengajuan Verifikasi Cek Plagiasi',
+      format('%s (%s) mengunggah hasil cek plagiasi untuk verifikasi.', COALESCE(v_student.full_name, 'Mahasiswa'), COALESCE(v_student.nim_nip, '-')),
+      'plagiarism', 'plagiarism_checks', NEW.id, 'admin-plagiarism'
+    );
+  ELSIF TG_OP = 'UPDATE' AND NEW.status IS DISTINCT FROM OLD.status AND NEW.status IN ('approved', 'rejected', 'revision_required') THEN
+    PERFORM public.notify_superadmins(
+      COALESCE(NEW.verified_by, NEW.student_id),
+      COALESCE((SELECT full_name FROM public.profiles WHERE id = NEW.verified_by), v_student.full_name),
+      COALESCE((SELECT role_code FROM public.profiles WHERE id = NEW.verified_by), 'student'),
+      'mahasiswa',
+      'Status Cek Plagiasi: ' || UPPER(REPLACE(NEW.status, '_', ' ')),
+      format('Hasil cek plagiasi %s berstatus %s.', COALESCE(v_student.full_name, 'Mahasiswa'), REPLACE(NEW.status, '_', ' ')),
+      'plagiarism', 'plagiarism_checks', NEW.id, 'admin-plagiarism'
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_superadmin_plagiarism ON public.plagiarism_checks;
+CREATE TRIGGER trg_notify_superadmin_plagiarism
+  AFTER INSERT OR UPDATE ON public.plagiarism_checks
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_plagiarism();
+
+-- Trigger 11: graduation_records (Yudisium) -> Superadmin
+CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_graduation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_student public.profiles%ROWTYPE;
+BEGIN
+  SELECT * INTO v_student FROM public.profiles WHERE id = NEW.student_id;
+
+  IF NEW.status = 'submitted' AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM 'submitted') THEN
+    PERFORM public.notify_superadmins(
+      NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
+      'Pengajuan Berkas Yudisium Dikirim',
+      format('%s (%s) mengajukan pendaftaran dan berkas Yudisium.', COALESCE(v_student.full_name, 'Mahasiswa'), COALESCE(v_student.nim_nip, '-')),
+      'graduation', 'graduation_records', NEW.id, 'admin-yudisium'
+    );
+  ELSIF TG_OP = 'UPDATE' AND NEW.status IS DISTINCT FROM OLD.status AND NEW.status IN ('under_verification', 'revision_required', 'approved', 'graduated') THEN
+    PERFORM public.notify_superadmins(
+      COALESCE(NEW.validated_by, NEW.student_id),
+      COALESCE((SELECT full_name FROM public.profiles WHERE id = NEW.validated_by), v_student.full_name),
+      COALESCE((SELECT role_code FROM public.profiles WHERE id = NEW.validated_by), 'student'),
+      'mahasiswa',
+      'Status Yudisium: ' || UPPER(REPLACE(NEW.status, '_', ' ')),
+      format('Status Yudisium %s diperbarui menjadi %s.', COALESCE(v_student.full_name, 'Mahasiswa'), REPLACE(NEW.status, '_', ' ')),
+      'graduation', 'graduation_records', NEW.id, 'admin-yudisium'
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_superadmin_graduation ON public.graduation_records;
+CREATE TRIGGER trg_notify_superadmin_graduation
+  AFTER INSERT OR UPDATE ON public.graduation_records
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_graduation();
+
+-- ============================================================================
 -- SECTION 6: ROW LEVEL SECURITY (RLS) ON ALL 22 TABLES (IDEMPOTENT)
 -- ============================================================================
 
@@ -2901,6 +4183,30 @@ ALTER TABLE public.password_reset_challenges ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.password_reset_attempts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.password_reset_tokens ENABLE ROW LEVEL SECURITY;
 
+-- Defense Checklist Status & Audit Log RLS (Verified statuses updated strictly via SECURITY DEFINER RPCs)
+ALTER TABLE public.defense_requirement_statuses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.defense_checklist_logs ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "def_req_statuses_select" ON public.defense_requirement_statuses;
+CREATE POLICY "def_req_statuses_select" ON public.defense_requirement_statuses FOR SELECT USING (
+  student_id = auth.uid()
+  OR public.is_program_admin()
+  OR public.is_assigned_supervisor(thesis_id)
+  OR public.is_assigned_examiner(thesis_id)
+);
+
+DROP POLICY IF EXISTS "def_req_statuses_write_admin" ON public.defense_requirement_statuses;
+CREATE POLICY "def_req_statuses_write_admin" ON public.defense_requirement_statuses FOR ALL USING (
+  public.is_program_admin()
+);
+
+DROP POLICY IF EXISTS "def_chk_logs_select" ON public.defense_checklist_logs;
+CREATE POLICY "def_chk_logs_select" ON public.defense_checklist_logs FOR SELECT USING (
+  student_id = auth.uid()
+  OR public.is_program_admin()
+  OR public.is_assigned_supervisor(thesis_id)
+);
+
 -- ============================================================================
 -- SECTION 6B: POSTGRESQL TABLE, SCHEMA & SEQUENCE GRANTS (REQUIRED FOR SUPABASE)
 -- ============================================================================
@@ -2942,11 +4248,13 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
   public.notifications,
   public.official_decrees,
   public.graduation_certificates,
-  public.thesis_revisions
+  public.thesis_revisions,
+  public.defense_requirement_statuses
 TO authenticated;
 
--- Activity logs remain immutable (append-only for authenticated)
+-- Activity logs & defense checklist audit logs remain immutable (append-only)
 GRANT SELECT, INSERT ON public.activity_logs TO authenticated;
+GRANT SELECT ON public.defense_checklist_logs TO authenticated;
 
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated, service_role;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
@@ -3084,7 +4392,9 @@ BEGIN
     'system_settings',
     'official_decrees',
     'graduation_certificates',
-    'thesis_revisions'
+    'thesis_revisions',
+    'defense_requirement_statuses',
+    'defense_checklist_logs'
   ]
   LOOP
     BEGIN

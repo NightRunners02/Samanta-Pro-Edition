@@ -7,7 +7,7 @@ import { Modal } from '../../components/ui/Modal';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
-import { logActivity, sendNotification, supabase } from '../../lib/supabase';
+import { logActivity, logExaminerDocumentView, sendNotification, supabase } from '../../lib/supabase';
 import { calculateWeightedScore, formatDate, formatDateTime, getLetterGrade } from '../../lib/utils';
 import type {
   ExamSchedule,
@@ -143,7 +143,9 @@ export function ExaminerSchedulePage() {
       showToast('Naskah ujian tugas akhir belum tersedia', 'info');
       return;
     }
-    setPreviewDoc(data as ThesisDocument);
+    const doc = data as ThesisDocument;
+    setPreviewDoc(doc);
+    logExaminerDocumentView(thesisId, doc.id, doc.title);
   };
 
   const openScoringModal = (row: AssignedExamRow) => {
@@ -590,7 +592,12 @@ export function ExaminerSchedulePage() {
                     {rev.document && (
                       <button
                         type="button"
-                        onClick={() => setPreviewDoc(rev.document || null)}
+                        onClick={() => {
+                          setPreviewDoc(rev.document || null);
+                          if (rev.document) {
+                            logExaminerDocumentView(rev.thesis_id, rev.document.id, rev.document.title);
+                          }
+                        }}
                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
                       >
                         <Eye className="w-3.5 h-3.5" />

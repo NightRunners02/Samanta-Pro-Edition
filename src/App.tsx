@@ -227,7 +227,7 @@ function TAFlowRouter() {
 
       // Shared
       case 'notifications':
-        return <NotificationsPage />;
+        return <NotificationsPage onNavigate={setActivePage} />;
       case 'profile':
         return <ProfileSettingsPage />;
       default:

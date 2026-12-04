@@ -43,6 +43,12 @@ const STATUS_CONFIG: Record<
   rejected: { label: 'Ditolak', colorClass: 'text-rose-700 dark:text-rose-400', icon: 'x' },
   cancelled: { label: 'Dibatalkan', colorClass: 'text-rose-700 dark:text-rose-400', icon: 'x' },
   inactive: { label: 'Nonaktif', colorClass: 'text-slate-500 dark:text-slate-400', icon: 'x' },
+  belum_terpenuhi: { label: 'Belum Terpenuhi', colorClass: 'text-rose-700 dark:text-rose-400', icon: 'x' },
+  menunggu_verifikasi: { label: 'Menunggu Verifikasi', colorClass: 'text-amber-700 dark:text-amber-400', icon: 'clock' },
+  perlu_revisi: { label: 'Perlu Revisi', colorClass: 'text-amber-700 dark:text-amber-400', icon: 'alert' },
+  terpenuhi: { label: 'Terpenuhi', colorClass: 'text-emerald-700 dark:text-emerald-400', icon: 'check' },
+  upload_terkunci: { label: 'Upload Terkunci', colorClass: 'text-rose-700 dark:text-rose-400', icon: 'lock' },
+  upload_terbuka: { label: 'Upload Terbuka', colorClass: 'text-emerald-700 dark:text-emerald-400', icon: 'check' },
 };
 
 export function StatusBadge({ status, className }: { status?: string | null; className?: string }) {

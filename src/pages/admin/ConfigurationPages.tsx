@@ -1374,7 +1374,11 @@ export function RequirementsManagementPage() {
               <label className="block font-medium mb-1">Rule Key (Opsional)</label>
               <select
                 value={ruleKey}
-                onChange={(e) => setRuleKey(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setRuleKey(val);
+                  if (!val) setRuleValue('');
+                }}
                 className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               >
                 <option value="min_sks">min_sks</option>
@@ -1383,7 +1387,8 @@ export function RequirementsManagementPage() {
                 <option value="chapters_approved">chapters_approved</option>
                 <option value="min_guidance">min_guidance</option>
                 <option value="supervisor_approval">supervisor_approval</option>
-                <option value="">Manual</option>
+                <option value="plagiarism_approved">plagiarism_approved</option>
+                <option value="">Manual (Verifikasi Admin / Pembimbing)</option>
               </select>
             </div>
             <div>
@@ -1391,8 +1396,9 @@ export function RequirementsManagementPage() {
               <input
                 value={ruleValue}
                 onChange={(e) => setRuleValue(e.target.value)}
-                placeholder="Contoh: 110 / 2.75 / 8"
-                className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                disabled={!ruleKey}
+                placeholder={!ruleKey ? 'Diverifikasi manual' : 'Contoh: 110 / 2.75 / 8'}
+                className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 disabled:opacity-50"
               />
             </div>
             <div>

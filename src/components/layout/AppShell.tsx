@@ -40,6 +40,7 @@ export function AppShell({ activePage, onNavigate, children }: AppShellProps) {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [avatarLoadError, setAvatarLoadError] = useState(false);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [unreadCount, setUnreadCount] = useState<number>(0);
   const [lecturerQuotas, setLecturerQuotas] = useState<LecturerQuotaSummary[]>([]);
   const [selectedQuotaLecturer, setSelectedQuotaLecturer] = useState<LecturerQuotaSummary | null>(null);
 
@@ -69,18 +70,26 @@ export function AppShell({ activePage, onNavigate, children }: AppShellProps) {
     );
   }, [searchQuery, allowedNav]);
 
-  // Real-time notifications listener
+  // Real-time notifications listener + exact unread count
   useEffect(() => {
     if (!profile?.id) return;
 
     const loadNotifs = async () => {
-      const { data } = await supabase
-        .from('notifications')
-        .select('*')
-        .eq('user_id', profile.id)
-        .order('created_at', { ascending: false })
-        .limit(15);
+      const [{ data }, { count }] = await Promise.all([
+        supabase
+          .from('notifications')
+          .select('*')
+          .eq('user_id', profile.id)
+          .order('created_at', { ascending: false })
+          .limit(15),
+        supabase
+          .from('notifications')
+          .select('*', { count: 'exact', head: true })
+          .eq('user_id', profile.id)
+          .eq('is_read', false),
+      ]);
       if (data) setNotifications(data as AppNotification[]);
+      if (typeof count === 'number') setUnreadCount(count);
     };
 
     loadNotifs();
@@ -179,8 +188,6 @@ export function AppShell({ activePage, onNavigate, children }: AppShellProps) {
     [lecturerQuotas]
   );
 
-  const unreadCount = notifications.filter((n) => !n.is_read).length;
-
   const markAsRead = async (id: string) => {
     await supabase
       .from('notifications')
@@ -189,6 +196,7 @@ export function AppShell({ activePage, onNavigate, children }: AppShellProps) {
     setNotifications((prev) =>
       prev.map((n) => (n.id === id ? { ...n, is_read: true } : n))
     );
+    setUnreadCount((c) => Math.max(0, c - 1));
   };
 
   const appName = systemSettings?.app_name || 'TAFlow';
@@ -518,7 +526,7 @@ export function AppShell({ activePage, onNavigate, children }: AppShellProps) {
                           onClick={() => {
                             if (!n.is_read) markAsRead(n.id);
                             setNotifOpen(false);
-                            onNavigate('notifications');
+                            onNavigate(n.target_page || 'notifications');
                           }}
                           className={cn(
                             'w-full text-left px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors',
@@ -538,7 +546,8 @@ export function AppShell({ activePage, onNavigate, children }: AppShellProps) {
                           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2">
                             {n.message}
                           </p>
-                          <p className="text-[10px] font-mono text-slate-400 mt-1">
+                          <p className="text-[10px] font-mono text-slate-400 mt-1 truncate">
+                            {n.actor_name ? `${n.actor_name} · ` : ''}
                             {formatDateTime(n.created_at)}
                           </p>
                         </button>

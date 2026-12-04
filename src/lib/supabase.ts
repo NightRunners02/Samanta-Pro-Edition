@@ -239,6 +239,7 @@ export async function uploadPrivateDocument(params: {
     .single();
 
   if (dbError) {
+    await supabase.storage.from(bucketName).remove([filePath]);
     return { data: null, error: dbError.message };
   }
 
@@ -258,6 +259,11 @@ export async function sendNotification(params: {
   category?: string;
   entityType?: string;
   entityId?: string;
+  actorId?: string | null;
+  actorName?: string | null;
+  actorRole?: string | null;
+  sourceCategory?: 'mahasiswa' | 'dosen_pembimbing' | 'dosen_penguji' | 'sistem';
+  targetPage?: string | null;
 }): Promise<void> {
   const { error } = await supabase.from('notifications').insert({
     user_id: params.userId,
@@ -266,9 +272,29 @@ export async function sendNotification(params: {
     category: params.category || 'general',
     entity_type: params.entityType || null,
     entity_id: params.entityId || null,
+    actor_id: params.actorId || null,
+    actor_name: params.actorName || null,
+    actor_role: params.actorRole || null,
+    source_category: params.sourceCategory || 'sistem',
+    target_page: params.targetPage || null,
   });
   if (error) {
     console.warn('Notification insert skipped:', error.message);
+  }
+}
+
+export async function logExaminerDocumentView(
+  thesisId: string,
+  documentId: string,
+  documentTitle?: string | null
+): Promise<void> {
+  const { error } = await supabase.rpc('log_examiner_document_view', {
+    p_thesis_id: thesisId,
+    p_document_id: documentId,
+    p_document_title: documentTitle || null,
+  });
+  if (error) {
+    console.warn('Examiner document view log skipped:', error.message);
   }
 }
 
