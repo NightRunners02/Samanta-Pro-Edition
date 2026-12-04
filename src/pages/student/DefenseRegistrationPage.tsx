@@ -22,8 +22,10 @@ import { TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+import { syncCompletedExamSchedules } from '../../lib/decreeService';
 import { logActivity, supabase, uploadPrivateDocument } from '../../lib/supabase';
 import {
+  computeEffectiveExamStatus,
   formatDate,
   formatDateTime,
   getLetterGrade,
@@ -88,6 +90,7 @@ export function DefenseRegistrationPage() {
     async (opts?: { silent?: boolean }) => {
       if (!profile?.id) return;
       if (!opts?.silent) setLoading(true);
+      await syncCompletedExamSchedules();
 
       const [{ data: tData }, { data: progData }, { data: reqData }] = await Promise.all([
         supabase
@@ -276,7 +279,10 @@ export function DefenseRegistrationPage() {
           setSupportingDoc(null);
         }
 
-        const sched = (schedData as ExamSchedule) || null;
+        const rawSched = (schedData as ExamSchedule) || null;
+        const sched = rawSched
+          ? { ...rawSched, status: computeEffectiveExamStatus(rawSched) }
+          : null;
         setSchedule(sched);
         setScores((scoreData || []) as ExamScore[]);
 
@@ -285,7 +291,11 @@ export function DefenseRegistrationPage() {
             .from('examiner_assignments')
             .select('*, lecturer:profiles!examiner_assignments_lecturer_id_fkey(*)')
             .eq('schedule_id', sched.id);
-          setExaminers((exData || []) as ExaminerAssignment[]);
+          setExaminers(
+            ((exData || []) as ExaminerAssignment[]).filter((ex) =>
+              Boolean(ex.lecturer_id && ex.lecturer?.full_name)
+            )
+          );
         } else {
           setExaminers([]);
         }
@@ -754,11 +764,19 @@ export function DefenseRegistrationPage() {
             <div className="pt-2 border-t border-blue-200/70 dark:border-blue-900/50 text-xs">
               <p className="font-medium mb-1">Dewan Penguji:</p>
               <div className="flex flex-wrap gap-3">
-                {examiners.map((ex) => (
-                  <span key={ex.id}>
-                    {ex.lecturer?.full_name} ({ex.examiner_role.replace(/_/g, ' ')})
-                  </span>
-                ))}
+                {examiners.map((ex) => {
+                  const roleLabel =
+                    ex.examiner_role === 'examiner_1'
+                      ? 'Penguji 1'
+                      : ex.examiner_role === 'examiner_2'
+                        ? 'Penguji 2'
+                        : 'Penguji';
+                  return (
+                    <span key={ex.id}>
+                      {ex.lecturer?.full_name} ({roleLabel})
+                    </span>
+                  );
+                })}
               </div>
             </div>
           )}

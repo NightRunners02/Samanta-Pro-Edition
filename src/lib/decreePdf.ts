@@ -278,7 +278,7 @@ export function generateOfficialDecreePdf(input: DecreePdfInput): Blob {
         ]
       : [
           'a. bahwa dalam rangka pelaksanaan Ujian Sidang Tugas Akhir mahasiswa sebagai evaluasi akhir capaian akademik, perlu dibentuk Dewan Penguji yang objektif dan kompeten;',
-          'b. bahwa dosen yang namanya tercantum dalam Surat Keputusan ini memenuhi kualifikasi untuk bertugas sebagai Ketua dan Anggota Dewan Penguji.',
+          'b. bahwa dosen yang namanya tercantum dalam Surat Keputusan ini memenuhi kualifikasi untuk bertugas sebagai Dewan Penguji Tugas Akhir.',
         ]
   );
 
@@ -438,7 +438,7 @@ export function generateOfficialDecreePdf(input: DecreePdfInput): Blob {
 
   renderDiktumIntro(
     'KETIGA',
-    `Keputusan ini berlaku sejak tanggal ditetapkan dan apabila di kemudian hari terdapat perubahan penugasan atau kekeliruan, akan dilakukan penerbitan ulang sebagaimana mestinya (Versi Dokumen: v${input.versionNumber}).`
+    'Keputusan ini berlaku sejak tanggal ditetapkan dan apabila di kemudian hari terdapat perubahan penugasan atau kekeliruan, akan dilakukan perbaikan sebagaimana mestinya.'
   );
 
   // ========================================================================
@@ -501,7 +501,7 @@ export function generateOfficialDecreePdf(input: DecreePdfInput): Blob {
     doc.setFontSize(7.8);
     doc.setTextColor(100, 116, 139);
     doc.text(
-      `Arsip Resmi ${input.institutionName} · No. ${input.letterNumber} · Kode Verifikasi: ${input.verificationCode} · v${input.versionNumber}`,
+      `Arsip Resmi ${input.institutionName} · No. ${input.letterNumber} · Kode Verifikasi: ${input.verificationCode}`,
       marginLeft,
       pageHeight - 11
     );

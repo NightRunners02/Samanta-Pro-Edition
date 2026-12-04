@@ -11,8 +11,16 @@ import {
 import { CardGridSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
+import { syncCompletedExamSchedules } from '../../lib/decreeService';
 import { supabase } from '../../lib/supabase';
-import { CHAPTER_TITLES, formatDate, formatDateTime, isChapterConfirmed } from '../../lib/utils';
+import {
+  CHAPTER_TITLES,
+  REVISION_STATUS_LABELS,
+  computeEffectiveExamStatus,
+  formatDate,
+  formatDateTime,
+  isChapterConfirmed,
+} from '../../lib/utils';
 import type {
   ExamScore,
   ExaminerAssignment,
@@ -23,7 +31,14 @@ import type {
 } from '../../types/database';
 
 type AssignedExamItem = ExaminerAssignment & {
-  schedule?: { exam_date: string; start_time: string; room_name: string; exam_type: string; status: string };
+  schedule?: {
+    exam_date: string;
+    start_time: string;
+    end_time?: string;
+    room_name: string;
+    exam_type: string;
+    status: string;
+  };
   thesis?: { id: string; title: string; student?: { full_name: string; nim_nip: string } };
 };
 
@@ -45,6 +60,7 @@ export function LecturerDashboard({ onNavigate }: { onNavigate: (pageId: string)
       if (withLoader) setLoading(true);
 
       if (profile.role_code === 'examiner') {
+        await syncCompletedExamSchedules();
         const [{ data: exData }, { data: scData }] = await Promise.all([
           supabase
             .from('examiner_assignments')
@@ -52,11 +68,16 @@ export function LecturerDashboard({ onNavigate }: { onNavigate: (pageId: string)
               '*, schedule:exam_schedules(*), thesis:thesis_submissions(id, title, student:profiles!thesis_submissions_student_id_fkey(full_name, nim_nip))'
             )
             .eq('lecturer_id', profile.id)
-            .in('examiner_role', ['chair', 'examiner_1', 'examiner_2']),
+            .in('examiner_role', ['examiner_1', 'examiner_2', 'chair']),
           supabase.from('exam_scores').select('*').eq('examiner_id', profile.id),
         ]);
 
-        const examRows = (exData || []) as AssignedExamItem[];
+        const examRows = ((exData || []) as AssignedExamItem[]).map((row) => ({
+          ...row,
+          schedule: row.schedule
+            ? { ...row.schedule, status: computeEffectiveExamStatus(row.schedule) }
+            : undefined,
+        }));
         setExams(examRows);
         setMyScores((scData || []) as ExamScore[]);
 
@@ -128,10 +149,16 @@ export function LecturerDashboard({ onNavigate }: { onNavigate: (pageId: string)
   if (loading) return <CardGridSkeleton count={4} />;
 
   if (isExaminer) {
-    const upcomingExams = exams.filter((e) => e.schedule && ['scheduled', 'rescheduled', 'ongoing'].includes(e.schedule.status));
+    const upcomingExams = exams.filter(
+      (e) =>
+        e.schedule &&
+        ['scheduled', 'rescheduled', 'ongoing'].includes(computeEffectiveExamStatus(e.schedule))
+    );
     const scoredScheduleIds = new Set(myScores.map((s) => s.schedule_id));
     const pendingScores = exams.filter((e) => !scoredScheduleIds.has(e.schedule_id));
-    const pendingRevisions = revisions.filter((r) => r.status === 'submitted');
+    const pendingRevisions = revisions.filter((r) =>
+      ['submitted', 'under_review'].includes(r.status)
+    );
 
     return (
       <div className="space-y-6">
@@ -222,8 +249,12 @@ export function LecturerDashboard({ onNavigate }: { onNavigate: (pageId: string)
                         {formatDate(ex.schedule?.exam_date)} · {ex.schedule?.start_time.slice(0, 5)} · {ex.schedule?.room_name}
                       </p>
                     </div>
-                    <span className="text-[11px] font-medium capitalize text-blue-700 dark:text-cyan-400 shrink-0">
-                      {ex.examiner_role.replace(/_/g, ' ')}
+                    <span className="text-[11px] font-medium text-blue-700 dark:text-cyan-400 shrink-0">
+                      {ex.examiner_role === 'examiner_1'
+                        ? 'Penguji 1'
+                        : ex.examiner_role === 'examiner_2'
+                          ? 'Penguji 2'
+                          : 'Penguji'}
                     </span>
                   </div>
                 ))}
@@ -255,7 +286,10 @@ export function LecturerDashboard({ onNavigate }: { onNavigate: (pageId: string)
                         Dikirim {formatDateTime(rev.submitted_at)}
                       </p>
                     </div>
-                    <StatusBadge status={rev.status} />
+                    <StatusBadge
+                      status={rev.status}
+                      customLabel={REVISION_STATUS_LABELS[rev.status] || rev.status}
+                    />
                   </div>
                 ))}
               </div>

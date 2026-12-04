@@ -1,5 +1,5 @@
 import { AlertCircle, CheckCircle2, Clock, Lock, XCircle } from 'lucide-react';
-import { cn } from '../../lib/utils';
+import { cn, computeEffectiveExamStatus, isRevisionConfirmedOrCompleted } from '../../lib/utils';
 import type {
   DefenseRegistration,
   ExamSchedule,
@@ -37,7 +37,7 @@ export function isDefenseCompleted(
   scores: ExamScore[] = []
 ): boolean {
   return (
-    defenseSchedule?.status === 'completed' ||
+    computeEffectiveExamStatus(defenseSchedule) === 'completed' ||
     defenseRegistration?.status === 'completed' ||
     scores.length > 0
   );
@@ -61,7 +61,7 @@ export function PostDefenseStepper({
     fullThesisDoc?.status === 'revision_required' ||
     fullThesisDoc?.status === 'rejected';
   const revisionApproved = thesisRevision
-    ? thesisRevision.status === 'approved'
+    ? isRevisionConfirmedOrCompleted(thesisRevision.status)
     : fullThesisDoc?.status === 'approved' ||
       (scoresFinalized && fullThesisDoc?.status !== 'revision_required' && fullThesisDoc?.status !== 'rejected');
 

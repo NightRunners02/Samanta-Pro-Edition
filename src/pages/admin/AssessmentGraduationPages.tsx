@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Award, Eye, GraduationCap, Loader2, Save } from 'lucide-react';
 import { GraduationCertificatesPanel } from '../../components/admin/GraduationCertificatesPanel';
+import { ThesisRevisionStatusPanel } from '../../components/shared/ThesisRevisionStatusPanel';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { DocumentViewerModal } from '../../components/ui/DocumentViewerModal';
 import { Modal } from '../../components/ui/Modal';
@@ -11,8 +12,16 @@ import {
   ensureInitialCertificateIfEligible,
   issueGraduationCertificate,
 } from '../../lib/certificateService';
+import { formatLecturerAcademicName } from '../../lib/decreeService';
 import { logActivity, sendNotification, supabase } from '../../lib/supabase';
-import { cn, formatDate, getLetterGrade } from '../../lib/utils';
+import {
+  REVISION_STATUS_LABELS,
+  cn,
+  formatDate,
+  formatDateTime,
+  getLetterGrade,
+  isRevisionConfirmedOrCompleted,
+} from '../../lib/utils';
 import type {
   ExamScore,
   GraduationCertificate,
@@ -23,6 +32,7 @@ import type {
   Profile,
   ScoringWeights,
   ThesisDocument,
+  ThesisRevision,
   ThesisSubmission,
 } from '../../types/database';
 
@@ -35,6 +45,12 @@ export function ScoreManagementPage() {
 
   const [loading, setLoading] = useState(true);
   const [scores, setScores] = useState<Array<ExamScore & { thesis?: ThesisSubmission & { student?: Profile } }>>([]);
+  const [revisions, setRevisions] = useState<
+    Array<ThesisRevision & { thesis?: ThesisSubmission; student?: Profile }>
+  >([]);
+  const [selectedRevision, setSelectedRevision] = useState<
+    (ThesisRevision & { thesis?: ThesisSubmission; student?: Profile }) | null
+  >(null);
   const [weights, setWeights] = useState<ScoringWeights>({
     presentation: 15,
     substance: 25,
@@ -51,18 +67,36 @@ export function ScoreManagementPage() {
     }
   }, [systemSettings]);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    const { data } = await supabase
-      .from('exam_scores')
-      .select('*, examiner:profiles!exam_scores_examiner_id_fkey(*), thesis:thesis_submissions(*, student:profiles!thesis_submissions_student_id_fkey(*))')
-      .order('created_at', { ascending: false });
-    setScores((data || []) as typeof scores);
-    setLoading(false);
+  const loadData = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setLoading(true);
+    const [{ data: scoreData }, { data: revData }] = await Promise.all([
+      supabase
+        .from('exam_scores')
+        .select('*, examiner:profiles!exam_scores_examiner_id_fkey(*), thesis:thesis_submissions(*, student:profiles!thesis_submissions_student_id_fkey(*))')
+        .order('created_at', { ascending: false }),
+      supabase
+        .from('thesis_revisions')
+        .select(
+          '*, student:profiles!thesis_revisions_student_id_fkey(*), thesis:thesis_submissions(*), document:thesis_documents(*), reviewer:profiles!thesis_revisions_reviewed_by_fkey(*), confirmer:profiles!thesis_revisions_confirmed_by_fkey(*)'
+        )
+        .order('updated_at', { ascending: false }),
+    ]);
+    setScores((scoreData || []) as typeof scores);
+    setRevisions((revData || []) as typeof revisions);
+    if (!opts?.silent) setLoading(false);
   }, []);
 
   useEffect(() => {
     loadData();
+    const channel = supabase
+      .channel('admin_scores_revisions_realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_scores' }, () => loadData({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_revisions' }, () => loadData({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_revision_logs' }, () => loadData({ silent: true }))
+      .subscribe();
+    return () => {
+      supabase.removeChannel(channel);
+    };
   }, [loadData]);
 
   const totalWeight =
@@ -132,12 +166,89 @@ export function ScoreManagementPage() {
     },
   ];
 
+  const revisionColumns: ColumnDef<(typeof revisions)[number]>[] = [
+    {
+      key: 'student',
+      header: 'Mahasiswa',
+      sortValue: (r) => r.student?.full_name || '',
+      render: (r) => (
+        <div>
+          <p className="font-medium">{r.student?.full_name || '—'}</p>
+          <p className="text-[11px] font-mono text-slate-500">{r.student?.nim_nip || '—'}</p>
+        </div>
+      ),
+    },
+    {
+      key: 'thesis',
+      header: 'Judul Tugas Akhir',
+      render: (r) => <p className="max-w-xs line-clamp-2 text-xs">{r.thesis?.title || '—'}</p>,
+    },
+    {
+      key: 'status',
+      header: 'Status Revisi',
+      render: (r) => (
+        <StatusBadge
+          status={r.status}
+          customLabel={REVISION_STATUS_LABELS[r.status] || r.status}
+        />
+      ),
+    },
+    {
+      key: 'submitted_at',
+      header: 'Pengiriman Terakhir',
+      render: (r) => (
+        <span className="font-mono text-xs tabular-nums">
+          {r.submitted_at ? formatDateTime(r.submitted_at) : 'Belum dikirim'}
+        </span>
+      ),
+    },
+    {
+      key: 'reviewer',
+      header: 'Dosen Pemeriksa',
+      render: (r) => {
+        const person = r.confirmer || r.reviewer;
+        return (
+          <span className="text-xs">
+            {person ? formatLecturerAcademicName(person) : 'Belum diperiksa'}
+          </span>
+        );
+      },
+    },
+    {
+      key: 'confirmed_at',
+      header: 'Tgl Konfirmasi',
+      render: (r) => {
+        const confAt = r.confirmed_at || (isRevisionConfirmedOrCompleted(r.status) ? r.reviewed_at : null);
+        return (
+          <span className="font-mono text-xs tabular-nums">
+            {confAt ? formatDateTime(confAt) : '—'}
+          </span>
+        );
+      },
+    },
+    {
+      key: 'actions',
+      header: 'Aksi',
+      align: 'right',
+      render: (r) => (
+        <button
+          type="button"
+          onClick={() => setSelectedRevision(r)}
+          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+        >
+          <Eye className="w-3.5 h-3.5" />
+          Detail
+        </button>
+      ),
+    },
+  ];
+
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-bold tracking-tight">Score Management & Rubrik Penilaian</h1>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          Konfigurasi bobot rubrik penilaian sidang dan rekap nilai dari seluruh dosen penguji.
+          Konfigurasi bobot rubrik penilaian sidang, rekap nilai dari dosen penguji, serta pemantauan status revisi tugas akhir mahasiswa.
         </p>
       </div>
 
@@ -195,6 +306,53 @@ export function ScoreManagementPage() {
         emptyTitle="Belum ada nilai sidang masuk"
         emptyDescription="Nilai dari dosen penguji akan terakumulasi di sini."
       />
+
+      <div className="space-y-3 pt-2">
+        <div>
+          <h2 className="text-sm font-semibold">Monitoring Status Revisi Tugas Akhir (Seluruh Mahasiswa)</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            Pantau pengiriman revisi, catatan dosen pembimbing/penguji, dan konfirmasi penyelesaian revisi mahasiswa.
+          </p>
+        </div>
+        <DataTable
+          data={revisions}
+          columns={revisionColumns}
+          keyField={(r) => r.id}
+          loading={loading}
+          searchPlaceholder="Cari nama atau NIM mahasiswa..."
+          searchFilter={(r, q) =>
+            (r.student?.full_name || '').toLowerCase().includes(q) ||
+            (r.student?.nim_nip || '').toLowerCase().includes(q) ||
+            (r.thesis?.title || '').toLowerCase().includes(q)
+          }
+          emptyTitle="Belum ada data revisi tugas akhir"
+          emptyDescription="Data revisi pasca-ujian mahasiswa akan tampil otomatis di sini."
+        />
+      </div>
+
+      <Modal
+        open={Boolean(selectedRevision)}
+        onClose={() => setSelectedRevision(null)}
+        title="Detail Status Revisi Tugas Akhir"
+        subtitle={
+          selectedRevision
+            ? `${selectedRevision.student?.full_name || ''} — ${selectedRevision.thesis?.title || ''}`
+            : ''
+        }
+        maxWidth="xl"
+      >
+        {selectedRevision && (
+          <ThesisRevisionStatusPanel
+            thesisId={selectedRevision.thesis_id}
+            studentId={selectedRevision.student_id}
+            studentName={selectedRevision.student?.full_name}
+            scheduleId={selectedRevision.schedule_id}
+            mode="admin"
+            revision={selectedRevision}
+            onUpdated={() => loadData({ silent: true })}
+          />
+        )}
+      </Modal>
     </div>
   );
 }

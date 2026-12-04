@@ -29,9 +29,17 @@ import {
   ensureInitialDecreeIfEligible,
   isExaminerDecreeEligible,
   isSupervisorDecreeEligible,
+  syncCompletedExamSchedules,
 } from '../../lib/decreeService';
 import { supabase } from '../../lib/supabase';
-import { cn, formatDate, formatDateTime, isChapterConfirmed } from '../../lib/utils';
+import {
+  cn,
+  computeEffectiveExamStatus,
+  formatDate,
+  formatDateTime,
+  isChapterConfirmed,
+  isRevisionConfirmedOrCompleted,
+} from '../../lib/utils';
 import type {
   ActivityLog,
   AppNotification,
@@ -85,9 +93,10 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [activities, setActivities] = useState<ActivityLog[]>([]);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (opts?: { silent?: boolean }) => {
     if (!profile?.id) return;
-    setLoading(true);
+    if (!opts?.silent) setLoading(true);
+    await syncCompletedExamSchedules();
 
     const { data: thesisList } = await supabase
       .from('thesis_submissions')
@@ -125,7 +134,12 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
 
     setNotifications((notifData || []) as AppNotification[]);
     setActivities((actData || []) as ActivityLog[]);
-    setSchedules((schedData || []) as ExamSchedule[]);
+    setSchedules(
+      ((schedData || []) as ExamSchedule[]).map((s) => ({
+        ...s,
+        status: computeEffectiveExamStatus(s),
+      }))
+    );
 
     if (currentThesis) {
       const [
@@ -226,23 +240,29 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
 
     const channel = supabase
       .channel(`student_dashboard_${profile.id}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_submissions', filter: `student_id=eq.${profile.id}` }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_supervisors', filter: `student_id=eq.${profile.id}` }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_progress', filter: `student_id=eq.${profile.id}` }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'supervision_sessions', filter: `student_id=eq.${profile.id}` }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_schedules', filter: `student_id=eq.${profile.id}` }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'examiner_assignments' }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'defense_registrations', filter: `student_id=eq.${profile.id}` }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_revisions', filter: `student_id=eq.${profile.id}` }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_scores' }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'plagiarism_checks', filter: `student_id=eq.${profile.id}` }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'graduation_records', filter: `student_id=eq.${profile.id}` }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'graduation_certificates', filter: `student_id=eq.${profile.id}` }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'official_decrees', filter: `student_id=eq.${profile.id}` }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${profile.id}` }, loadAll)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_submissions', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_supervisors', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_progress', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'supervision_sessions', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_schedules', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'examiner_assignments' }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'defense_registrations', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_revisions', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_scores' }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'plagiarism_checks', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'graduation_records', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'graduation_certificates', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'official_decrees', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
       .subscribe();
 
+    const timer = window.setInterval(() => loadAll({ silent: true }), 30000);
+    const onFocus = () => loadAll({ silent: true });
+    window.addEventListener('focus', onFocus);
+
     return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
       supabase.removeChannel(channel);
     };
   }, [loadAll, profile?.id]);
@@ -265,12 +285,14 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
     [thesis, defense, latestDefenseSchedule, defenseExaminers]
   );
 
-  // Automatically generate & archive initial v1 PDF when workflow requirements are satisfied
+  // Automatically generate & archive initial PDF when workflow requirements are satisfied
   useEffect(() => {
     if (loading || !thesis) return;
 
     const hasSupDecree = decrees.some((d) => d.decree_type === 'sk_pembimbing');
     const hasExDecree = decrees.some((d) => d.decree_type === 'sk_penguji');
+    const defenseCompleted =
+      computeEffectiveExamStatus(latestDefenseSchedule) === 'completed';
 
     const runBootstrap = async () => {
       if (supervisorDecreeEligible && !hasSupDecree) {
@@ -291,7 +313,7 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
         }
       }
 
-      if (examinerDecreeEligible && !hasExDecree) {
+      if (examinerDecreeEligible && defenseCompleted && !hasExDecree) {
         const key = `${thesis.id}:sk_penguji`;
         if (!bootstrappedRef.current[key]) {
           bootstrappedRef.current[key] = true;
@@ -393,11 +415,14 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
           : 'not_started';
 
     const scoreRevisionStatus: StepState =
-      thesisRevision?.status === 'approved' || (scores.some((s) => s.is_finalized) && !thesisRevision)
+      isRevisionConfirmedOrCompleted(thesisRevision?.status) ||
+      (scores.some((s) => s.is_finalized) && !thesisRevision)
         ? 'completed'
         : thesisRevision?.status === 'needs_revision'
           ? 'needs_revision'
-          : scores.length > 0 || thesisRevision?.status === 'submitted'
+          : scores.length > 0 ||
+              thesisRevision?.status === 'submitted' ||
+              thesisRevision?.status === 'under_review'
             ? 'in_progress'
             : defExecStatus === 'completed'
               ? 'pending'

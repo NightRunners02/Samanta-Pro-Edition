@@ -7,7 +7,6 @@ import {
   Eye,
   FileBadge2,
   FileCheck2,
-  History,
   Loader2,
   RefreshCw,
 } from 'lucide-react';
@@ -46,9 +45,9 @@ const DECREE_SPECS: Array<Omit<DecreeCardSpec, 'eligible'>> = [
     type: 'sk_penguji',
     title: 'SK Penguji',
     description:
-      'Surat Keputusan resmi penetapan Ketua dan Anggota Dewan Penguji Sidang Tugas Akhir oleh Program Studi.',
+      'Surat Keputusan resmi penetapan Dewan Penguji Sidang Tugas Akhir oleh Program Studi.',
     requirementHint:
-      'Otomatis tersedia setelah dosen penguji sidang ditetapkan dan disetujui admin.',
+      'Otomatis tersedia setelah dosen penguji sidang ditetapkan atau ujian selesai dilaksanakan.',
   },
 ];
 
@@ -60,10 +59,7 @@ export function SupportingDecreesSection({
 }: SupportingDecreesSectionProps) {
   const { showToast } = useToast();
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
-  const [previewState, setPreviewState] = useState<{
-    decree: OfficialDecree;
-    versions: OfficialDecree[];
-  } | null>(null);
+  const [previewDecree, setPreviewDecree] = useState<OfficialDecree | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
   const [previewSignedUrl, setPreviewSignedUrl] = useState<string | null>(null);
@@ -100,7 +96,7 @@ export function SupportingDecreesSection({
   };
 
   useEffect(() => {
-    if (!previewState) {
+    if (!previewDecree) {
       setPreviewBlobUrl((prev) => {
         if (prev) URL.revokeObjectURL(prev);
         return null;
@@ -109,8 +105,8 @@ export function SupportingDecreesSection({
       setPreviewError(null);
       return;
     }
-    loadPreviewBinary(previewState.decree);
-  }, [previewState?.decree.id]);
+    loadPreviewBinary(previewDecree);
+  }, [previewDecree?.id]);
 
   useEffect(() => {
     return () => {
@@ -131,10 +127,12 @@ export function SupportingDecreesSection({
     showToast(`${decree.decree_type === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji'} berhasil diunduh`, 'success');
   };
 
-  const getVersionsForType = (type: DecreeType) =>
-    decrees
+  const getActiveDecreeForType = (type: DecreeType): OfficialDecree | null => {
+    const matches = decrees
       .filter((d) => d.decree_type === type)
       .sort((a, b) => b.version_number - a.version_number);
+    return matches.find((d) => d.is_latest) || matches[0] || null;
+  };
 
   const cards: DecreeCardSpec[] = DECREE_SPECS.map((spec) => ({
     ...spec,
@@ -158,20 +156,13 @@ export function SupportingDecreesSection({
           </p>
         </div>
         <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-          {
-            cards.filter((c) => {
-              const latest = getVersionsForType(c.type)[0];
-              return Boolean(latest);
-            }).length
-          }
-          /2 Dokumen Tersedia
+          {cards.filter((c) => Boolean(getActiveDecreeForType(c.type))).length}/2 Dokumen Tersedia
         </span>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {cards.map((card) => {
-          const versions = getVersionsForType(card.type);
-          const latest = versions.find((v) => v.is_latest) || versions[0] || null;
+          const latest = getActiveDecreeForType(card.type);
           const isAvailable = Boolean(latest);
           const isGenerating = generatingType === card.type && !latest;
           const Icon = card.type === 'sk_pembimbing' ? FileBadge2 : FileCheck2;
@@ -201,16 +192,9 @@ export function SupportingDecreesSection({
                       <Icon className="w-5 h-5" />
                     </div>
                     <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          {card.title}
-                        </h3>
-                        {latest && (
-                          <span className="text-[11px] font-mono px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300">
-                            v{latest.version_number}
-                          </span>
-                        )}
-                      </div>
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        {card.title}
+                      </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
                         {card.description}
                       </p>
@@ -278,7 +262,7 @@ export function SupportingDecreesSection({
                   <div className="flex items-center gap-2 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
                     <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                     <span>
-                      Terdapat pembaruan data penugasan terbaru. Menunggu penerbitan ulang versi SK oleh Admin Prodi.
+                      Terdapat pembaruan data penugasan terbaru. Menunggu penerbitan ulang SK oleh Admin Prodi.
                     </span>
                   </div>
                 )}
@@ -286,24 +270,15 @@ export function SupportingDecreesSection({
 
               {/* Action Buttons */}
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800">
-                <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                  {versions.length > 1 && latest && (
-                    <button
-                      type="button"
-                      onClick={() => setPreviewState({ decree: latest, versions })}
-                      className="inline-flex items-center gap-1 text-blue-700 dark:text-cyan-400 hover:underline font-medium"
-                    >
-                      <History className="w-3.5 h-3.5" />
-                      <span>Riwayat Versi ({versions.length})</span>
-                    </button>
-                  )}
-                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {latest?.file_name || `${card.title}.pdf`}
+                </p>
 
                 <div className="flex flex-wrap items-center gap-2 ml-auto">
                   <button
                     type="button"
                     disabled={!latest || isGenerating}
-                    onClick={() => latest && setPreviewState({ decree: latest, versions })}
+                    onClick={() => latest && setPreviewDecree(latest)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:pointer-events-none transition-colors"
                   >
                     <Eye className="w-3.5 h-3.5" />
@@ -330,73 +305,44 @@ export function SupportingDecreesSection({
         })}
       </div>
 
-      {/* Real PDF Preview & Version History Modal */}
-      {previewState && (
+      {/* Real PDF Preview Modal */}
+      {previewDecree && (
         <Modal
-          open={Boolean(previewState)}
-          onClose={() => setPreviewState(null)}
+          open={Boolean(previewDecree)}
+          onClose={() => setPreviewDecree(null)}
           title={
-            previewState.decree.decree_type === 'sk_pembimbing'
-              ? `Preview SK Pembimbing — ${previewState.decree.letter_number}`
-              : `Preview SK Penguji — ${previewState.decree.letter_number}`
+            previewDecree.decree_type === 'sk_pembimbing'
+              ? `Preview SK Pembimbing — ${previewDecree.letter_number}`
+              : `Preview SK Penguji — ${previewDecree.letter_number}`
           }
-          subtitle={`Versi v${previewState.decree.version_number} · Diterbitkan ${formatDate(
-            previewState.decree.issued_date
-          )} oleh ${previewState.decree.issuer_name}`}
+          subtitle={`Diterbitkan ${formatDate(previewDecree.issued_date)} oleh ${previewDecree.issuer_name}`}
           maxWidth="xl"
           footer={
-            <div className="w-full flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                {previewState.versions.length > 1 && (
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-                    <History className="w-3.5 h-3.5 text-slate-400" />
-                    <span>Versi:</span>
-                    <select
-                      value={previewState.decree.id}
-                      onChange={(e) => {
-                        const found = previewState.versions.find((v) => v.id === e.target.value);
-                        if (found) {
-                          setPreviewState({ ...previewState, decree: found });
-                        }
-                      }}
-                      className="px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    >
-                      {previewState.versions.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          v{v.version_number} — {v.letter_number} ({formatDate(v.issued_date)})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2">
-                {previewSignedUrl && (
-                  <a
-                    href={previewSignedUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>Buka Tab Baru</span>
-                  </a>
-                )}
-                <button
-                  type="button"
-                  disabled={downloadingId === previewState.decree.id}
-                  onClick={() => handleDownload(previewState.decree)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-50 transition-colors"
+            <div className="w-full flex flex-wrap items-center justify-end gap-2">
+              {previewSignedUrl && (
+                <a
+                  href={previewSignedUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                 >
-                  {downloadingId === previewState.decree.id ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Download className="w-3.5 h-3.5" />
-                  )}
-                  <span>Download PDF</span>
-                </button>
-              </div>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Buka Tab Baru</span>
+                </a>
+              )}
+              <button
+                type="button"
+                disabled={downloadingId === previewDecree.id}
+                onClick={() => handleDownload(previewDecree)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-50 transition-colors"
+              >
+                {downloadingId === previewDecree.id ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                <span>Download PDF</span>
+              </button>
             </div>
           }
         >
@@ -416,7 +362,7 @@ export function SupportingDecreesSection({
           {!previewLoading && !previewError && iframeSrc && (
             <iframe
               src={iframeSrc}
-              title={`Preview ${previewState.decree.letter_number}`}
+              title={`Preview ${previewDecree.letter_number}`}
               className="w-full h-[68vh] rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950"
             />
           )}

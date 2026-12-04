@@ -693,6 +693,29 @@ CREATE TABLE IF NOT EXISTS public.official_decrees (
 CREATE INDEX IF NOT EXISTS idx_official_decrees_student ON public.official_decrees(student_id, decree_type, is_latest);
 CREATE INDEX IF NOT EXISTS idx_official_decrees_thesis ON public.official_decrees(thesis_id, decree_type, version_number DESC);
 
+-- Deduplicate any legacy letter_number before enforcing unique constraint
+DO $$
+BEGIN
+  UPDATE public.official_decrees d
+  SET letter_number = d.letter_number || '-' || SUBSTRING(d.id::text, 1, 6)
+  WHERE d.id IN (
+    SELECT id FROM (
+      SELECT id, ROW_NUMBER() OVER (PARTITION BY letter_number ORDER BY created_at ASC, id ASC) AS rn
+      FROM public.official_decrees
+    ) dup
+    WHERE dup.rn > 1
+  );
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_official_decrees_letter_number_unique ON public.official_decrees(letter_number);
+
+-- 23b. decree_number_sequences (Atomic Sequential Decree Numbering without Burning Unused Numbers)
+CREATE TABLE IF NOT EXISTS public.decree_number_sequences (
+  sequence_key TEXT PRIMARY KEY,
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- 24. graduation_certificates (Sertifikat Kelulusan Tugas Akhir with QR Verification & Version History)
 CREATE TABLE IF NOT EXISTS public.graduation_certificates (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -721,7 +744,7 @@ CREATE INDEX IF NOT EXISTS idx_grad_certs_student ON public.graduation_certifica
 CREATE INDEX IF NOT EXISTS idx_grad_certs_record ON public.graduation_certificates(graduation_record_id, version DESC);
 CREATE INDEX IF NOT EXISTS idx_grad_certs_verify ON public.graduation_certificates(verification_code);
 
--- 25. thesis_revisions (Post-Exam Revision Submissions & Examiner Verification)
+-- 25. thesis_revisions (Post-Exam Revision Submissions & Supervisor/Examiner Verification)
 CREATE TABLE IF NOT EXISTS public.thesis_revisions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   thesis_id UUID NOT NULL REFERENCES public.thesis_submissions(id) ON DELETE CASCADE,
@@ -730,17 +753,68 @@ CREATE TABLE IF NOT EXISTS public.thesis_revisions (
   document_id UUID REFERENCES public.thesis_documents(id) ON DELETE SET NULL,
   student_notes TEXT,
   examiner_notes TEXT,
+  supervisor_notes TEXT,
   reviewed_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'submitted', 'needs_revision', 'approved')),
+  confirmed_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('none', 'pending', 'submitted', 'under_review', 'needs_revision', 'confirmed', 'approved', 'completed')),
   submitted_at TIMESTAMPTZ,
   reviewed_at TIMESTAMPTZ,
+  confirmed_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (thesis_id)
 );
 
+-- Idempotent column & constraint upgrade for existing databases
+ALTER TABLE public.thesis_revisions
+  ADD COLUMN IF NOT EXISTS supervisor_notes TEXT,
+  ADD COLUMN IF NOT EXISTS confirmed_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ;
+
+DO $$
+DECLARE
+  v_con_name TEXT;
+BEGIN
+  FOR v_con_name IN
+    SELECT con.conname
+    FROM pg_constraint con
+    JOIN pg_class rel ON rel.oid = con.conrelid
+    JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+    WHERE nsp.nspname = 'public'
+      AND rel.relname = 'thesis_revisions'
+      AND con.contype = 'c'
+      AND pg_get_constraintdef(con.oid) ILIKE '%status%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.thesis_revisions DROP CONSTRAINT IF EXISTS %I;', v_con_name);
+  END LOOP;
+
+  ALTER TABLE public.thesis_revisions
+    ADD CONSTRAINT thesis_revisions_status_check
+    CHECK (status IN ('none', 'pending', 'submitted', 'under_review', 'needs_revision', 'confirmed', 'approved', 'completed'));
+EXCEPTION WHEN duplicate_object THEN
+  NULL;
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_thesis_revisions_student ON public.thesis_revisions(student_id);
 CREATE INDEX IF NOT EXISTS idx_thesis_revisions_schedule ON public.thesis_revisions(schedule_id);
+
+-- 25b. thesis_revision_logs (Audit Trail of Status Revision Changes)
+CREATE TABLE IF NOT EXISTS public.thesis_revision_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  revision_id UUID NOT NULL REFERENCES public.thesis_revisions(id) ON DELETE CASCADE,
+  thesis_id UUID NOT NULL REFERENCES public.thesis_submissions(id) ON DELETE CASCADE,
+  student_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  previous_status TEXT,
+  new_status TEXT NOT NULL,
+  actor_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  actor_name TEXT,
+  actor_role TEXT,
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_thesis_revision_logs_thesis ON public.thesis_revision_logs(thesis_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_thesis_revision_logs_rev ON public.thesis_revision_logs(revision_id, created_at DESC);
 
 -- 26. password_reset_challenges (Server-generated anti-bot math CAPTCHA for self-service recovery)
 CREATE TABLE IF NOT EXISTS public.password_reset_challenges (
@@ -831,7 +905,7 @@ BEGIN
     'seminar_registrations', 'defense_registrations', 'exam_schedules', 'exam_scores',
     'plagiarism_checks', 'graduation_records', 'system_settings', 'official_decrees',
     'graduation_certificates', 'thesis_revisions', 'password_reset_attempts',
-    'defense_requirement_statuses'
+    'defense_requirement_statuses', 'decree_number_sequences'
   ]
   LOOP
     EXECUTE format('DROP TRIGGER IF EXISTS trg_%I_updated_at ON public.%I;', tbl, tbl);
@@ -1243,6 +1317,92 @@ DROP TRIGGER IF EXISTS trg_examiners_mark_decree_reissue ON public.examiner_assi
 CREATE TRIGGER trg_examiners_mark_decree_reissue
   AFTER INSERT OR UPDATE OR DELETE ON public.examiner_assignments
   FOR EACH ROW EXECUTE FUNCTION public.handle_examiner_changed_mark_reissue();
+
+-- Mark SK Penguji needs_reissue when schedule date/time/room changes (excluding automatic status->completed)
+CREATE OR REPLACE FUNCTION public.handle_exam_schedule_changed_mark_reissue()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF NEW.exam_type = 'defense' AND (
+    NEW.exam_date IS DISTINCT FROM OLD.exam_date
+    OR NEW.start_time IS DISTINCT FROM OLD.start_time
+    OR NEW.end_time IS DISTINCT FROM OLD.end_time
+    OR NEW.room_name IS DISTINCT FROM OLD.room_name
+  ) THEN
+    UPDATE public.official_decrees
+    SET needs_reissue = TRUE
+    WHERE thesis_id = NEW.thesis_id
+      AND decree_type = 'sk_penguji'
+      AND is_latest = TRUE;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_exam_schedules_mark_decree_reissue ON public.exam_schedules;
+CREATE TRIGGER trg_exam_schedules_mark_decree_reissue
+  AFTER UPDATE ON public.exam_schedules
+  FOR EACH ROW EXECUTE FUNCTION public.handle_exam_schedule_changed_mark_reissue();
+
+-- Automatic Audit Log for Thesis Revision Status Transitions
+CREATE OR REPLACE FUNCTION public.trg_fn_log_thesis_revision_status()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_actor_id UUID;
+  v_actor public.profiles%ROWTYPE;
+  v_notes TEXT;
+BEGIN
+  IF TG_OP = 'UPDATE'
+     AND NEW.status IS NOT DISTINCT FROM OLD.status
+     AND NEW.examiner_notes IS NOT DISTINCT FROM OLD.examiner_notes
+     AND NEW.supervisor_notes IS NOT DISTINCT FROM OLD.supervisor_notes
+     AND NEW.document_id IS NOT DISTINCT FROM OLD.document_id
+  THEN
+    RETURN NEW;
+  END IF;
+
+  IF NEW.status = 'submitted' THEN
+    v_actor_id := COALESCE(auth.uid(), NEW.student_id);
+    v_notes := NEW.student_notes;
+  ELSE
+    v_actor_id := COALESCE(auth.uid(), NEW.confirmed_by, NEW.reviewed_by, NEW.student_id);
+    v_notes := COALESCE(NULLIF(TRIM(COALESCE(NEW.supervisor_notes, '')), ''), NULLIF(TRIM(COALESCE(NEW.examiner_notes, '')), ''), NEW.student_notes);
+  END IF;
+
+  IF v_actor_id IS NOT NULL THEN
+    SELECT * INTO v_actor FROM public.profiles WHERE id = v_actor_id;
+  END IF;
+
+  INSERT INTO public.thesis_revision_logs (
+    revision_id, thesis_id, student_id, previous_status, new_status,
+    actor_id, actor_name, actor_role, notes
+  ) VALUES (
+    NEW.id,
+    NEW.thesis_id,
+    NEW.student_id,
+    CASE WHEN TG_OP = 'UPDATE' THEN OLD.status ELSE NULL END,
+    NEW.status,
+    v_actor_id,
+    COALESCE(v_actor.full_name, CASE WHEN NEW.status = 'submitted' THEN 'Mahasiswa' ELSE 'Dosen Pemeriksa' END),
+    COALESCE(v_actor.role_code, CASE WHEN NEW.status = 'submitted' THEN 'student' ELSE 'supervisor' END),
+    v_notes
+  );
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_log_thesis_revision_status ON public.thesis_revisions;
+CREATE TRIGGER trg_log_thesis_revision_status
+  AFTER INSERT OR UPDATE ON public.thesis_revisions
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_log_thesis_revision_status();
 
 CREATE OR REPLACE FUNCTION public.prevent_self_role_escalation()
 RETURNS TRIGGER
@@ -2402,6 +2562,247 @@ END;
 $$;
 
 GRANT EXECUTE ON FUNCTION public.check_exam_schedule_conflicts(DATE, TIME, TIME, TEXT, UUID, UUID[], UUID) TO authenticated;
+
+-- Real-Time Asia/Jakarta (WIB, UTC+7) Exam Schedule Auto-Completion Sync
+CREATE OR REPLACE FUNCTION public.sync_completed_exam_schedules()
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_updated_count INTEGER := 0;
+BEGIN
+  UPDATE public.exam_schedules es
+  SET status = 'completed',
+      updated_at = NOW()
+  WHERE es.status IN ('scheduled', 'rescheduled', 'ongoing')
+    AND ((es.exam_date::text || ' ' || es.end_time::text)::timestamp AT TIME ZONE 'Asia/Jakarta') <= NOW();
+
+  GET DIAGNOSTICS v_updated_count = ROW_COUNT;
+  RETURN v_updated_count;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.sync_completed_exam_schedules() TO authenticated;
+
+-- Helper: Roman numeral month & clean institutional letter number builder (SK/{FAK}/{INST}/{SEQ}/{ROMAN}/{YEAR})
+CREATE OR REPLACE FUNCTION public.build_decree_letter_number(
+  p_seq INTEGER,
+  p_faculty_code TEXT,
+  p_inst_code TEXT,
+  p_issued_date DATE
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_months TEXT[] := ARRAY['I','II','III','IV','V','VI','VII','VIII','IX','X','XI','XII'];
+  v_month_idx INTEGER;
+  v_year TEXT;
+BEGIN
+  v_month_idx := GREATEST(1, LEAST(12, EXTRACT(MONTH FROM COALESCE(p_issued_date, CURRENT_DATE))::INTEGER));
+  v_year := TO_CHAR(COALESCE(p_issued_date, CURRENT_DATE), 'YYYY');
+  RETURN format(
+    'SK/%s/%s/%s/%s/%s',
+    COALESCE(NULLIF(UPPER(TRIM(p_faculty_code)), ''), 'FT'),
+    COALESCE(NULLIF(UPPER(TRIM(p_inst_code)), ''), 'TAFLOW'),
+    LPAD(GREATEST(1, p_seq)::TEXT, 3, '0'),
+    v_months[v_month_idx],
+    v_year
+  );
+END;
+$$;
+
+-- Read-Only Peek Next Decree Letter Number (NEVER increments or burns a sequence number)
+CREATE OR REPLACE FUNCTION public.peek_next_decree_letter_number(
+  p_decree_type TEXT,
+  p_thesis_id UUID,
+  p_issued_date DATE DEFAULT CURRENT_DATE
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_faculty_code TEXT;
+  v_inst_code TEXT;
+  v_year TEXT;
+  v_seq_key TEXT;
+  v_last_seq INTEGER := 0;
+  v_existing_count INTEGER := 0;
+  v_next_seq INTEGER := 1;
+  v_candidate TEXT;
+BEGIN
+  SELECT COALESCE(d.code, sd.code, 'FT')
+  INTO v_faculty_code
+  FROM public.thesis_submissions ts
+  LEFT JOIN public.programs p ON p.id = ts.program_id
+  LEFT JOIN public.departments d ON d.id = p.department_id
+  LEFT JOIN public.profiles st ON st.id = ts.student_id
+  LEFT JOIN public.departments sd ON sd.id = st.department_id
+  WHERE ts.id = p_thesis_id
+  LIMIT 1;
+
+  SELECT REGEXP_REPLACE(UPPER(COALESCE(app_name, 'TAFLOW')), '[^A-Z0-9]', '', 'g')
+  INTO v_inst_code
+  FROM public.system_settings
+  ORDER BY updated_at DESC NULLS LAST
+  LIMIT 1;
+
+  v_faculty_code := COALESCE(NULLIF(v_faculty_code, ''), 'FT');
+  v_inst_code := COALESCE(NULLIF(LEFT(v_inst_code, 8), ''), 'TAFLOW');
+  v_year := TO_CHAR(COALESCE(p_issued_date, CURRENT_DATE), 'YYYY');
+  v_seq_key := format('SK:%s:%s', v_faculty_code, v_year);
+
+  SELECT COALESCE(last_seq, 0) INTO v_last_seq
+  FROM public.decree_number_sequences
+  WHERE sequence_key = v_seq_key;
+
+  SELECT COUNT(*)::INTEGER INTO v_existing_count
+  FROM public.official_decrees
+  WHERE EXTRACT(YEAR FROM issued_date)::TEXT = v_year;
+
+  v_next_seq := GREATEST(COALESCE(v_last_seq, 0), COALESCE(v_existing_count, 0)) + 1;
+
+  LOOP
+    v_candidate := public.build_decree_letter_number(v_next_seq, v_faculty_code, v_inst_code, p_issued_date);
+    EXIT WHEN NOT EXISTS (
+      SELECT 1 FROM public.official_decrees od WHERE od.letter_number = v_candidate
+    );
+    v_next_seq := v_next_seq + 1;
+  END LOOP;
+
+  RETURN v_candidate;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.peek_next_decree_letter_number(TEXT, UUID, DATE) TO authenticated;
+
+-- Atomic Official Decree Persistence (locks sequence & supersedes older active record cleanly)
+CREATE OR REPLACE FUNCTION public.save_official_decree(
+  p_thesis_id UUID,
+  p_student_id UUID,
+  p_decree_type TEXT,
+  p_letter_number TEXT,
+  p_issued_date DATE,
+  p_issued_by UUID,
+  p_issuer_name TEXT,
+  p_issuer_title TEXT,
+  p_issuer_nip TEXT,
+  p_institution_name TEXT,
+  p_faculty_name TEXT,
+  p_program_name TEXT,
+  p_version_number INTEGER,
+  p_assignment_hash TEXT,
+  p_snapshot_data JSONB,
+  p_bucket_name TEXT,
+  p_file_path TEXT,
+  p_file_name TEXT,
+  p_file_size BIGINT
+)
+RETURNS public.official_decrees
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_is_admin BOOLEAN := public.is_program_admin();
+  v_existing_v1 public.official_decrees%ROWTYPE;
+  v_inserted public.official_decrees%ROWTYPE;
+  v_faculty_code TEXT;
+  v_year TEXT;
+  v_seq_key TEXT;
+  v_parsed_seq INTEGER := 0;
+  v_clean_letter TEXT := TRIM(COALESCE(p_letter_number, ''));
+BEGIN
+  IF p_decree_type NOT IN ('sk_pembimbing', 'sk_penguji') THEN
+    RAISE EXCEPTION 'Tipe Surat Keputusan tidak valid.';
+  END IF;
+
+  IF NOT v_is_admin THEN
+    IF NOT (
+      p_student_id = auth.uid()
+      AND p_version_number = 1
+      AND public.can_student_bootstrap_decree(p_thesis_id, p_decree_type)
+    ) THEN
+      RAISE EXCEPTION 'Unauthorized: hanya admin yang dapat menerbitkan ulang Surat Keputusan.';
+    END IF;
+  END IF;
+
+  v_faculty_code := COALESCE(NULLIF(UPPER(TRIM(p_snapshot_data->>'faculty_code')), ''), 'FT');
+  v_year := TO_CHAR(COALESCE(p_issued_date, CURRENT_DATE), 'YYYY');
+  v_seq_key := format('SK:%s:%s', v_faculty_code, v_year);
+
+  -- Acquire transaction-scoped advisory locks for both thesis+type and numbering sequence
+  PERFORM pg_advisory_xact_lock(hashtext('official_decree_' || p_thesis_id::text || '_' || p_decree_type));
+  PERFORM pg_advisory_xact_lock(hashtext('decree_seq_' || v_seq_key));
+
+  -- Idempotency guard for initial automatic issuance (strictly 1 active SK if none issued)
+  IF p_version_number = 1 THEN
+    SELECT * INTO v_existing_v1
+    FROM public.official_decrees
+    WHERE thesis_id = p_thesis_id
+      AND decree_type = p_decree_type
+      AND is_latest = TRUE
+    ORDER BY version_number DESC
+    LIMIT 1;
+
+    IF FOUND THEN
+      RETURN v_existing_v1;
+    END IF;
+  END IF;
+
+  -- Re-check unique letter_number
+  IF v_clean_letter = '' OR EXISTS (SELECT 1 FROM public.official_decrees WHERE letter_number = v_clean_letter) THEN
+    RAISE EXCEPTION 'LETTER_NUMBER_CONFLICT: Nomor surat % sudah digunakan.', v_clean_letter;
+  END IF;
+
+  -- Mark prior active decrees as inactive archive (with explicit WHERE clause)
+  UPDATE public.official_decrees
+  SET is_latest = FALSE,
+      needs_reissue = FALSE,
+      updated_at = NOW()
+  WHERE thesis_id = p_thesis_id
+    AND decree_type = p_decree_type
+    AND is_latest = TRUE;
+
+  INSERT INTO public.official_decrees (
+    thesis_id, student_id, decree_type, letter_number, issued_date, issued_by,
+    issuer_name, issuer_title, issuer_nip, institution_name, faculty_name, program_name,
+    version_number, is_latest, needs_reissue, assignment_hash, snapshot_data,
+    bucket_name, file_path, file_name, file_size
+  ) VALUES (
+    p_thesis_id, p_student_id, p_decree_type, v_clean_letter, COALESCE(p_issued_date, CURRENT_DATE), p_issued_by,
+    p_issuer_name, p_issuer_title, p_issuer_nip, p_institution_name, p_faculty_name, p_program_name,
+    p_version_number, TRUE, FALSE, p_assignment_hash, COALESCE(p_snapshot_data, '{}'::jsonb),
+    COALESCE(NULLIF(p_bucket_name, ''), 'official-decrees'), p_file_path, p_file_name, COALESCE(p_file_size, 0)
+  )
+  RETURNING * INTO v_inserted;
+
+  -- Advance sequence counter ONLY after row is committed into official_decrees
+  BEGIN
+    v_parsed_seq := COALESCE(NULLIF(SPLIT_PART(v_clean_letter, '/', 4), '')::INTEGER, 0);
+  EXCEPTION WHEN OTHERS THEN
+    v_parsed_seq := 0;
+  END;
+
+  INSERT INTO public.decree_number_sequences (sequence_key, last_seq, updated_at)
+  VALUES (v_seq_key, GREATEST(1, v_parsed_seq), NOW())
+  ON CONFLICT (sequence_key) DO UPDATE
+  SET last_seq = GREATEST(public.decree_number_sequences.last_seq + 1, EXCLUDED.last_seq),
+      updated_at = NOW();
+
+  RETURN v_inserted;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.save_official_decree(
+  UUID, UUID, TEXT, TEXT, DATE, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, TEXT, JSONB, TEXT, TEXT, TEXT, BIGINT
+) TO authenticated;
 
 -- Public-safe Certificate QR Verification RPC (exposes ONLY fields required to validate authenticity)
 CREATE OR REPLACE FUNCTION public.verify_graduation_certificate(p_code TEXT)
@@ -3587,7 +3988,7 @@ CREATE TRIGGER trg_notify_superadmin_scores
   AFTER INSERT OR UPDATE ON public.exam_scores
   FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_scores();
 
--- Trigger 9: thesis_revisions (Student sends revision / Examiner approves or requests revision) -> Superadmin
+-- Trigger 9: thesis_revisions (Student sends revision / Supervisor or Examiner reviews/confirms) -> Superadmin
 CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_revisions()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -3596,7 +3997,10 @@ SET search_path = public
 AS $$
 DECLARE
   v_student public.profiles%ROWTYPE;
-  v_examiner public.profiles%ROWTYPE;
+  v_actor public.profiles%ROWTYPE;
+  v_source_cat TEXT;
+  v_title TEXT;
+  v_msg TEXT;
 BEGIN
   SELECT * INTO v_student FROM public.profiles WHERE id = NEW.student_id;
 
@@ -3604,21 +4008,41 @@ BEGIN
     PERFORM public.notify_superadmins(
       NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
       'Mahasiswa Mengirim Dokumen Revisi TA',
-      format('%s mengunggah dokumen revisi pasca-ujian untuk diverifikasi Dewan Penguji.', COALESCE(v_student.full_name, 'Mahasiswa')),
+      format('%s mengunggah dokumen revisi pasca-ujian untuk diperiksa.', COALESCE(v_student.full_name, 'Mahasiswa')),
       'thesis_revision', 'thesis_revisions', NEW.id, 'examiners'
     );
-  ELSIF NEW.status IN ('needs_revision', 'approved') AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM NEW.status OR NEW.examiner_notes IS DISTINCT FROM OLD.examiner_notes) THEN
-    IF NEW.reviewed_by IS NOT NULL THEN
-      SELECT * INTO v_examiner FROM public.profiles WHERE id = NEW.reviewed_by;
+  ELSIF NEW.status IN ('under_review', 'needs_revision', 'confirmed', 'approved', 'completed')
+    AND (
+      TG_OP = 'INSERT'
+      OR OLD.status IS DISTINCT FROM NEW.status
+      OR NEW.examiner_notes IS DISTINCT FROM OLD.examiner_notes
+      OR NEW.supervisor_notes IS DISTINCT FROM OLD.supervisor_notes
+    ) THEN
+    IF COALESCE(NEW.confirmed_by, NEW.reviewed_by, auth.uid()) IS NOT NULL THEN
+      SELECT * INTO v_actor FROM public.profiles WHERE id = COALESCE(NEW.confirmed_by, NEW.reviewed_by, auth.uid());
     END IF;
+    v_source_cat := CASE WHEN v_actor.role_code = 'supervisor' THEN 'dosen_pembimbing' ELSE 'dosen_penguji' END;
+    v_title := CASE
+      WHEN NEW.status IN ('confirmed', 'approved') THEN 'Revisi TA Dikonfirmasi Dosen'
+      WHEN NEW.status = 'completed' THEN 'Revisi Tugas Akhir Selesai'
+      WHEN NEW.status = 'under_review' THEN 'Revisi TA Sedang Diperiksa Dosen'
+      ELSE 'Dosen Meminta Perbaikan Revisi TA'
+    END;
+    v_msg := format(
+      '%s memperbarui status revisi TA %s menjadi %s.',
+      COALESCE(v_actor.full_name, 'Dosen Pemeriksa'),
+      COALESCE(v_student.full_name, 'Mahasiswa'),
+      REPLACE(NEW.status, '_', ' ')
+    );
+
     PERFORM public.notify_superadmins(
-      COALESCE(v_examiner.id, NEW.reviewed_by, auth.uid()),
-      COALESCE(v_examiner.full_name, 'Dosen Penguji'),
-      COALESCE(v_examiner.role_code, 'examiner'),
-      'dosen_penguji',
-      CASE WHEN NEW.status = 'approved' THEN 'Penguji Menyetujui Revisi TA' ELSE 'Penguji Meminta Revisi Tambahan TA' END,
-      format('%s memberikan status %s pada revisi TA %s.', COALESCE(v_examiner.full_name, 'Dosen Penguji'), REPLACE(NEW.status, '_', ' '), COALESCE(v_student.full_name, 'Mahasiswa')),
-      'thesis_revision', 'thesis_revisions', NEW.id, 'examiners'
+      COALESCE(v_actor.id, NEW.confirmed_by, NEW.reviewed_by, auth.uid()),
+      COALESCE(v_actor.full_name, 'Dosen Pemeriksa'),
+      COALESCE(v_actor.role_code, 'supervisor'),
+      v_source_cat,
+      v_title,
+      v_msg,
+      'thesis_revision', 'thesis_revisions', NEW.id, 'scores'
     );
   END IF;
 
@@ -3712,7 +4136,7 @@ CREATE TRIGGER trg_notify_superadmin_graduation
   FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_graduation();
 
 -- ============================================================================
--- SECTION 6: ROW LEVEL SECURITY (RLS) ON ALL 22 TABLES (IDEMPOTENT)
+-- SECTION 6: ROW LEVEL SECURITY (RLS) ON ALL 32 TABLES (IDEMPOTENT)
 -- ============================================================================
 
 ALTER TABLE public.roles ENABLE ROW LEVEL SECURITY;
@@ -4032,7 +4456,7 @@ CREATE POLICY "scores_update_examiner" ON public.exam_scores FOR UPDATE USING (
   OR public.is_program_admin()
 );
 
--- Thesis Revisions RLS (Post-Exam Revision Workflow)
+-- Thesis Revisions RLS (Post-Exam Revision Workflow: Student, Assigned Supervisors, Assigned Examiners, Admin)
 ALTER TABLE public.thesis_revisions ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "thesis_revisions_select" ON public.thesis_revisions;
@@ -4047,6 +4471,7 @@ DROP POLICY IF EXISTS "thesis_revisions_insert" ON public.thesis_revisions;
 CREATE POLICY "thesis_revisions_insert" ON public.thesis_revisions FOR INSERT WITH CHECK (
   student_id = auth.uid()
   OR public.is_program_admin()
+  OR public.is_assigned_supervisor(thesis_id)
   OR public.is_strict_examiner(thesis_id)
 );
 
@@ -4054,7 +4479,19 @@ DROP POLICY IF EXISTS "thesis_revisions_update" ON public.thesis_revisions;
 CREATE POLICY "thesis_revisions_update" ON public.thesis_revisions FOR UPDATE USING (
   student_id = auth.uid()
   OR public.is_program_admin()
+  OR public.is_assigned_supervisor(thesis_id)
   OR public.is_strict_examiner(thesis_id)
+);
+
+-- Thesis Revision Logs RLS (Append-only audit trail via trigger)
+ALTER TABLE public.thesis_revision_logs ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "thesis_revision_logs_select" ON public.thesis_revision_logs;
+CREATE POLICY "thesis_revision_logs_select" ON public.thesis_revision_logs FOR SELECT USING (
+  student_id = auth.uid()
+  OR public.is_program_admin()
+  OR public.is_assigned_supervisor(thesis_id)
+  OR public.is_assigned_examiner(thesis_id)
 );
 
 -- Plagiarism Checks RLS
@@ -4153,6 +4590,14 @@ CREATE POLICY "official_decrees_delete_admin" ON public.official_decrees FOR DEL
   public.is_program_admin()
 );
 
+-- Decree Number Sequences RLS (Atomic numbering managed via SECURITY DEFINER RPCs; admins may read)
+ALTER TABLE public.decree_number_sequences ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "decree_number_sequences_select_admin" ON public.decree_number_sequences;
+CREATE POLICY "decree_number_sequences_select_admin" ON public.decree_number_sequences FOR SELECT USING (
+  public.is_program_admin()
+);
+
 -- Graduation Certificates RLS (Students strictly read own; ONLY Admin inserts, updates, revokes, or deletes)
 ALTER TABLE public.graduation_certificates ENABLE ROW LEVEL SECURITY;
 
@@ -4182,6 +4627,15 @@ CREATE POLICY "graduation_certificates_delete_admin" ON public.graduation_certif
 ALTER TABLE public.password_reset_challenges ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.password_reset_attempts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.password_reset_tokens ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "password_reset_challenges_deny_direct" ON public.password_reset_challenges;
+CREATE POLICY "password_reset_challenges_deny_direct" ON public.password_reset_challenges FOR ALL USING (FALSE) WITH CHECK (FALSE);
+
+DROP POLICY IF EXISTS "password_reset_attempts_deny_direct" ON public.password_reset_attempts;
+CREATE POLICY "password_reset_attempts_deny_direct" ON public.password_reset_attempts FOR ALL USING (FALSE) WITH CHECK (FALSE);
+
+DROP POLICY IF EXISTS "password_reset_tokens_deny_direct" ON public.password_reset_tokens;
+CREATE POLICY "password_reset_tokens_deny_direct" ON public.password_reset_tokens FOR ALL USING (FALSE) WITH CHECK (FALSE);
 
 -- Defense Checklist Status & Audit Log RLS (Verified statuses updated strictly via SECURITY DEFINER RPCs)
 ALTER TABLE public.defense_requirement_statuses ENABLE ROW LEVEL SECURITY;
@@ -4252,9 +4706,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
   public.defense_requirement_statuses
 TO authenticated;
 
--- Activity logs & defense checklist audit logs remain immutable (append-only)
+-- Activity logs, defense checklist logs & thesis revision logs remain immutable (append-only)
 GRANT SELECT, INSERT ON public.activity_logs TO authenticated;
 GRANT SELECT ON public.defense_checklist_logs TO authenticated;
+GRANT SELECT ON public.thesis_revision_logs TO authenticated;
+GRANT SELECT ON public.decree_number_sequences TO authenticated;
 
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated, service_role;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
@@ -4393,6 +4849,7 @@ BEGIN
     'official_decrees',
     'graduation_certificates',
     'thesis_revisions',
+    'thesis_revision_logs',
     'defense_requirement_statuses',
     'defense_checklist_logs'
   ]

@@ -10,6 +10,7 @@ import {
   Send,
   Users,
 } from 'lucide-react';
+import { ThesisRevisionStatusPanel } from '../../components/shared/ThesisRevisionStatusPanel';
 import { GraduationCertificateSection } from '../../components/student/GraduationCertificateSection';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { FileUploadField } from '../../components/ui/FileUploadField';
@@ -21,8 +22,16 @@ import { TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+import { syncCompletedExamSchedules } from '../../lib/decreeService';
 import { logActivity, sendNotification, supabase, uploadPrivateDocument } from '../../lib/supabase';
-import { formatDate, formatDateTime, getLetterGrade } from '../../lib/utils';
+import {
+  REVISION_STATUS_LABELS,
+  computeEffectiveExamStatus,
+  formatDate,
+  formatDateTime,
+  getLetterGrade,
+  isRevisionConfirmedOrCompleted,
+} from '../../lib/utils';
 import type {
   ExamSchedule,
   ExamScore,
@@ -32,18 +41,19 @@ import type {
   ThesisDocument,
   ThesisRevision,
   ThesisSubmission,
+  ThesisSupervisor,
 } from '../../types/database';
 
 function getExaminerRoleLabel(role: string): string {
   switch (role) {
-    case 'chair':
-      return 'Ketua Penguji';
     case 'examiner_1':
-      return 'Penguji I';
+      return 'Penguji 1';
     case 'examiner_2':
-      return 'Penguji II';
+      return 'Penguji 2';
+    case 'chair':
+      return 'Penguji';
     default:
-      return role.replace(/_/g, ' ');
+      return 'Penguji';
   }
 }
 
@@ -54,9 +64,11 @@ export function ExamSchedulePage() {
   const [schedule, setSchedule] = useState<ExamSchedule | null>(null);
   const [examiners, setExaminers] = useState<ExaminerAssignment[]>([]);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (opts?: { silent?: boolean }) => {
     if (!profile?.id) return;
-    setLoading(true);
+    if (!opts?.silent) setLoading(true);
+
+    await syncCompletedExamSchedules();
 
     const { data: tData } = await supabase
       .from('thesis_submissions')
@@ -79,7 +91,10 @@ export function ExamSchedulePage() {
         .limit(1)
         .maybeSingle();
 
-      const sched = (schedData as ExamSchedule) || null;
+      const rawSched = (schedData as ExamSchedule) || null;
+      const sched = rawSched
+        ? { ...rawSched, status: computeEffectiveExamStatus(rawSched) }
+        : null;
       setSchedule(sched);
 
       if (sched) {
@@ -87,13 +102,16 @@ export function ExamSchedulePage() {
           .from('examiner_assignments')
           .select('*, lecturer:profiles!examiner_assignments_lecturer_id_fkey(*)')
           .eq('schedule_id', sched.id)
-          .in('examiner_role', ['chair', 'examiner_1', 'examiner_2']);
-        setExaminers((exData || []) as ExaminerAssignment[]);
+          .in('examiner_role', ['examiner_1', 'examiner_2', 'chair']);
+        const filtered = ((exData || []) as ExaminerAssignment[]).filter((ex) =>
+          Boolean(ex.lecturer_id && ex.lecturer?.full_name)
+        );
+        setExaminers(filtered);
       } else {
         setExaminers([]);
       }
     }
-    setLoading(false);
+    if (!opts?.silent) setLoading(false);
   }, [profile?.id]);
 
   useEffect(() => {
@@ -101,10 +119,19 @@ export function ExamSchedulePage() {
     if (!profile?.id) return;
     const channel = supabase
       .channel(`student_exam_schedule_${profile.id}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_schedules', filter: `student_id=eq.${profile.id}` }, loadData)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'examiner_assignments' }, loadData)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_schedules', filter: `student_id=eq.${profile.id}` }, () => loadData({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'examiner_assignments' }, () => loadData({ silent: true }))
       .subscribe();
+
+    const timer = window.setInterval(() => {
+      loadData({ silent: true });
+    }, 30000);
+    const onFocus = () => loadData({ silent: true });
+    window.addEventListener('focus', onFocus);
+
     return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
       supabase.removeChannel(channel);
     };
   }, [loadData, profile?.id]);
@@ -121,6 +148,8 @@ export function ExamSchedulePage() {
     );
   }
 
+  const effectiveStatus = computeEffectiveExamStatus(schedule);
+
   return (
     <div className="space-y-6 max-w-5xl">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -130,7 +159,9 @@ export function ExamSchedulePage() {
             Informasi pelaksanaan ujian, lokasi atau tautan daring, serta dewan dosen penguji Anda.
           </p>
         </div>
-        <StatusBadge status={schedule.status} />
+        <div className="flex items-center gap-2">
+          <StatusBadge status={effectiveStatus} />
+        </div>
       </div>
 
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
@@ -387,6 +418,7 @@ export function ThesisRevisionsPage() {
   const [schedule, setSchedule] = useState<ExamSchedule | null>(null);
   const [scores, setScores] = useState<ExamScore[]>([]);
   const [examiners, setExaminers] = useState<ExaminerAssignment[]>([]);
+  const [supervisors, setSupervisors] = useState<ThesisSupervisor[]>([]);
   const [revision, setRevision] = useState<ThesisRevision | null>(null);
   const [savedDoc, setSavedDoc] = useState<ThesisDocument | null>(null);
 
@@ -397,6 +429,8 @@ export function ThesisRevisionsPage() {
     async (opts?: { silent?: boolean }) => {
       if (!profile?.id) return;
       if (!opts?.silent) setLoading(true);
+
+      await syncCompletedExamSchedules();
 
       const { data: tData } = await supabase
         .from('thesis_submissions')
@@ -410,35 +444,51 @@ export function ThesisRevisionsPage() {
       setThesis(currentThesis);
 
       if (currentThesis) {
-        const [{ data: schedData }, { data: scoreData }, { data: exData }, { data: revData }] =
-          await Promise.all([
-            supabase
-              .from('exam_schedules')
-              .select('*')
-              .eq('thesis_id', currentThesis.id)
-              .eq('exam_type', 'defense')
-              .order('created_at', { ascending: false })
-              .limit(1)
-              .maybeSingle(),
-            supabase
-              .from('exam_scores')
-              .select('*, examiner:profiles!exam_scores_examiner_id_fkey(*)')
-              .eq('thesis_id', currentThesis.id),
-            supabase
-              .from('examiner_assignments')
-              .select('*, lecturer:profiles!examiner_assignments_lecturer_id_fkey(*)')
-              .eq('thesis_id', currentThesis.id)
-              .in('examiner_role', ['chair', 'examiner_1', 'examiner_2']),
-            supabase
-              .from('thesis_revisions')
-              .select('*, document:thesis_documents(*), reviewer:profiles!thesis_revisions_reviewed_by_fkey(*)')
-              .eq('thesis_id', currentThesis.id)
-              .maybeSingle(),
-          ]);
+        const [
+          { data: schedData },
+          { data: scoreData },
+          { data: exData },
+          { data: supData },
+          { data: revData },
+        ] = await Promise.all([
+          supabase
+            .from('exam_schedules')
+            .select('*')
+            .eq('thesis_id', currentThesis.id)
+            .eq('exam_type', 'defense')
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle(),
+          supabase
+            .from('exam_scores')
+            .select('*, examiner:profiles!exam_scores_examiner_id_fkey(*)')
+            .eq('thesis_id', currentThesis.id),
+          supabase
+            .from('examiner_assignments')
+            .select('*, lecturer:profiles!examiner_assignments_lecturer_id_fkey(*)')
+            .eq('thesis_id', currentThesis.id)
+            .in('examiner_role', ['examiner_1', 'examiner_2', 'chair']),
+          supabase
+            .from('thesis_supervisors')
+            .select('*, lecturer:profiles!thesis_supervisors_lecturer_id_fkey(*)')
+            .eq('thesis_id', currentThesis.id)
+            .eq('status', 'active'),
+          supabase
+            .from('thesis_revisions')
+            .select(
+              '*, document:thesis_documents(*), reviewer:profiles!thesis_revisions_reviewed_by_fkey(*), confirmer:profiles!thesis_revisions_confirmed_by_fkey(*)'
+            )
+            .eq('thesis_id', currentThesis.id)
+            .maybeSingle(),
+        ]);
 
-        setSchedule((schedData as ExamSchedule) || null);
+        const rawSched = (schedData as ExamSchedule) || null;
+        setSchedule(
+          rawSched ? { ...rawSched, status: computeEffectiveExamStatus(rawSched) } : null
+        );
         setScores((scoreData || []) as ExamScore[]);
         setExaminers((exData || []) as ExaminerAssignment[]);
+        setSupervisors((supData || []) as ThesisSupervisor[]);
         const rev = (revData as ThesisRevision) || null;
         setRevision(rev);
         setSavedDoc(rev?.document || null);
@@ -458,6 +508,7 @@ export function ThesisRevisionsPage() {
     const channel = supabase
       .channel(`student_thesis_revisions_${profile.id}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_revisions', filter: `student_id=eq.${profile.id}` }, () => loadData({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_revision_logs' }, () => loadData({ silent: true }))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_scores' }, () => loadData({ silent: true }))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_documents', filter: `student_id=eq.${profile.id}` }, () => loadData({ silent: true }))
       .subscribe();
@@ -522,13 +573,20 @@ export function ThesisRevisionsPage() {
       return;
     }
 
+    const recipientIds = Array.from(
+      new Set([
+        ...examiners.map((ex) => ex.lecturer_id),
+        ...supervisors.map((sup) => sup.lecturer_id),
+      ].filter(Boolean))
+    );
+
     await Promise.all([
       logActivity('submit_thesis_revision', 'thesis_revisions', savedRev.id, {}),
-      ...examiners.map((ex) =>
+      ...recipientIds.map((lecturerId) =>
         sendNotification({
-          userId: ex.lecturer_id,
+          userId: lecturerId,
           title: 'Dokumen Revisi Tugas Akhir Dikirim',
-          message: `${profile.full_name} telah mengunggah dokumen revisi pasca-ujian. Silakan periksa pada menu Ujian & Penilaian.`,
+          message: `${profile.full_name} telah mengunggah dokumen revisi tugas akhir. Silakan periksa pada Status Revisi Tugas Akhir.`,
           category: 'thesis_revision',
           entityType: 'thesis_revisions',
           entityId: savedRev.id,
@@ -538,7 +596,7 @@ export function ThesisRevisionsPage() {
 
     setSubmitting(false);
     setRevisionFile(null);
-    showToast('Dokumen revisi berhasil dikirim ke dosen penguji', 'success');
+    showToast('Dokumen revisi berhasil dikirim ke dosen pembimbing & penguji', 'success');
     loadData({ silent: true });
   };
 
@@ -549,13 +607,15 @@ export function ThesisRevisionsPage() {
       <EmptyState
         icon={FileCheck2}
         title="Revisi Tugas Akhir Belum Tersedia"
-        description="Menu Revisi Tugas Akhir terbuka setelah pelaksanaan Ujian Tugas Akhir dan penerbitan catatan revisi oleh dosen penguji."
+        description="Menu Revisi Tugas Akhir terbuka setelah pelaksanaan Ujian Tugas Akhir atau penerbitan catatan revisi."
       />
     );
   }
 
   const examinerNotesList = scores.filter((s) => s.revision_notes);
-  const canUpload = !revision || revision.status !== 'approved';
+  const currentRevStatus = revision?.status || 'none';
+  const currentRevLabel = REVISION_STATUS_LABELS[currentRevStatus] || 'Belum Ada Revisi';
+  const canUpload = !isRevisionConfirmedOrCompleted(revision?.status);
 
   return (
     <div className="space-y-6 max-w-7xl">
@@ -563,11 +623,21 @@ export function ThesisRevisionsPage() {
         <div>
           <h1 className="text-xl font-bold tracking-tight">Revisi Tugas Akhir</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Unggah dokumen revisi pasca-ujian berdasarkan catatan dewan dosen penguji untuk diverifikasi hingga disetujui.
+            Unggah dokumen revisi pasca-ujian dan pantau status pemeriksaan hingga dikonfirmasi selesai.
           </p>
         </div>
-        <StatusBadge status={revision?.status || 'pending'} />
+        <StatusBadge status={currentRevStatus} customLabel={currentRevLabel} />
       </div>
+
+      <ThesisRevisionStatusPanel
+        thesisId={thesis.id}
+        studentId={profile?.id || ''}
+        studentName={profile?.full_name}
+        scheduleId={schedule?.id || null}
+        mode="student"
+        revision={revision}
+        onUpdated={() => loadData({ silent: true })}
+      />
 
       {examinerNotesList.length > 0 && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
@@ -588,26 +658,36 @@ export function ThesisRevisionsPage() {
         </div>
       )}
 
-      {revision?.examiner_notes && (
+      {(revision?.examiner_notes || revision?.supervisor_notes) && (
         <div
           className={`rounded-xl border p-4 flex items-start gap-3 text-xs ${
-            revision.status === 'approved'
+            isRevisionConfirmedOrCompleted(revision?.status)
               ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/20'
               : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20'
           }`}
         >
-          {revision.status === 'approved' ? (
+          {isRevisionConfirmedOrCompleted(revision?.status) ? (
             <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
           ) : (
             <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
           )}
-          <div>
-            <p className="font-semibold">
-              Feedback Verifikasi Penguji ({revision.reviewer?.full_name || 'Dosen Penguji'})
-            </p>
-            <p className="mt-0.5">{revision.examiner_notes}</p>
-            {revision.reviewed_at && (
-              <p className="text-[11px] font-mono opacity-75 mt-1">
+          <div className="space-y-1">
+            {revision?.supervisor_notes && (
+              <p>
+                <span className="font-semibold">Catatan Pembimbing: </span>
+                {revision.supervisor_notes}
+              </p>
+            )}
+            {revision?.examiner_notes && (
+              <p>
+                <span className="font-semibold">
+                  Catatan Penguji ({revision.reviewer?.full_name || 'Dosen Penguji'}):{' '}
+                </span>
+                {revision.examiner_notes}
+              </p>
+            )}
+            {revision?.reviewed_at && (
+              <p className="text-[11px] font-mono opacity-75">
                 Diperiksa: {formatDateTime(revision.reviewed_at)}
               </p>
             )}
@@ -622,7 +702,7 @@ export function ThesisRevisionsPage() {
         >
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-semibold">Unggah Dokumen Revisi</h2>
-            <StatusBadge status={revision?.status || 'pending'} />
+            <StatusBadge status={currentRevStatus} customLabel={currentRevLabel} />
           </div>
 
           {savedDoc && (
@@ -638,12 +718,12 @@ export function ThesisRevisionsPage() {
           {canUpload && (
             <>
               <FileUploadField
-                label={savedDoc ? 'Unggah Versi Revisi Baru (PDF/DOCX)' : 'Dokumen Revisi Tugas Akhir (PDF/DOCX) *'}
+                label={savedDoc ? 'Unggah Berkas Revisi Baru (PDF/DOCX)' : 'Dokumen Revisi Tugas Akhir (PDF/DOCX) *'}
                 accept=".pdf,.docx"
                 maxMb={systemSettings?.max_upload_mb || 25}
                 selectedFile={revisionFile}
                 onSelectFile={setRevisionFile}
-                helperText="Versi sebelumnya tetap tersimpan pada riwayat dokumen."
+                helperText="Unggahan terbaru menggantikan dokumen aktif untuk diperiksa dosen."
               />
 
               <div>
@@ -652,7 +732,7 @@ export function ThesisRevisionsPage() {
                   rows={3}
                   value={studentNotes}
                   onChange={(e) => setStudentNotes(e.target.value)}
-                  placeholder="Jelaskan poin-poin revisi yang telah diperbaiki sesuai masukan penguji..."
+                  placeholder="Jelaskan poin-poin revisi yang telah diperbaiki sesuai masukan dosen..."
                   className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
                 />
               </div>
@@ -664,7 +744,7 @@ export function ThesisRevisionsPage() {
                   className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-50"
                 >
                   {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                  Kirim Revisi ke Penguji
+                  Kirim Revisi Tugas Akhir
                 </button>
               </div>
             </>
@@ -672,7 +752,7 @@ export function ThesisRevisionsPage() {
 
           {!canUpload && (
             <p className="text-[11px] text-emerald-700 dark:text-emerald-300 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 px-3 py-2">
-              Revisi tugas akhir Anda telah disetujui oleh dosen penguji. Silakan lanjutkan ke tahap Kelulusan / Yudisium.
+              Revisi tugas akhir Anda telah dikonfirmasi selesai. Silakan lanjutkan ke tahap Verifikasi Plagiasi dan Yudisium.
             </p>
           )}
         </form>

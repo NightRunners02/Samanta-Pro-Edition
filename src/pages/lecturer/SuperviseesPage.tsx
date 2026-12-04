@@ -8,6 +8,7 @@ import {
   MessageSquareText,
   XCircle,
 } from 'lucide-react';
+import { ThesisRevisionStatusPanel } from '../../components/shared/ThesisRevisionStatusPanel';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { DocumentViewerModal } from '../../components/ui/DocumentViewerModal';
 import { Drawer, Modal } from '../../components/ui/Modal';
@@ -16,13 +17,20 @@ import { UserAvatar } from '../../components/ui/UserAvatar';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { getSignedAvatarUrls, logActivity, sendNotification, supabase } from '../../lib/supabase';
-import { CHAPTER_TITLES, formatDate, formatDateTime, isChapterConfirmed } from '../../lib/utils';
+import {
+  CHAPTER_TITLES,
+  REVISION_STATUS_LABELS,
+  formatDate,
+  formatDateTime,
+  isChapterConfirmed,
+} from '../../lib/utils';
 import type {
   DefenseRegistration,
   GuidanceStatus,
   SupervisionSession,
   ThesisDocument,
   ThesisProgress,
+  ThesisRevision,
   ThesisSubmission,
   ThesisSupervisor,
 } from '../../types/database';
@@ -37,6 +45,7 @@ export function SuperviseesPage() {
   const [sessions, setSessions] = useState<SupervisionSession[]>([]);
   const [progressByThesis, setProgressByThesis] = useState<Record<string, ThesisProgress[]>>({});
   const [defenseRegs, setDefenseRegs] = useState<Record<string, DefenseRegistration>>({});
+  const [revisionsByThesis, setRevisionsByThesis] = useState<Record<string, ThesisRevision>>({});
   const [avatarUrls, setAvatarUrls] = useState<Record<string, string>>({});
 
   // Track in-flight single-click approvals to prevent duplicate submissions
@@ -49,6 +58,7 @@ export function SuperviseesPage() {
 
   // Student guidance drawer & response modal
   const [selectedSup, setSelectedSup] = useState<ThesisSupervisor | null>(null);
+  const [revisionSup, setRevisionSup] = useState<ThesisSupervisor | null>(null);
   const [respondingSession, setRespondingSession] = useState<SupervisionSession | null>(null);
   const [lecturerNotes, setLecturerNotes] = useState('');
   const [altDate, setAltDate] = useState('');
@@ -82,7 +92,7 @@ export function SuperviseesPage() {
       const thesisIds = Array.from(new Set(supList.map((s) => s.thesis_id)));
 
       if (thesisIds.length > 0) {
-        const [{ data: sessData }, { data: progData }, { data: defData }] = await Promise.all([
+        const [{ data: sessData }, { data: progData }, { data: defData }, { data: revData }] = await Promise.all([
           supabase
             .from('supervision_sessions')
             .select('*, lecturer:profiles!supervision_sessions_lecturer_id_fkey(*), attachment:thesis_documents(*)')
@@ -98,6 +108,12 @@ export function SuperviseesPage() {
             .select('*')
             .in('thesis_id', thesisIds)
             .order('created_at', { ascending: false }),
+          supabase
+            .from('thesis_revisions')
+            .select(
+              '*, document:thesis_documents(*), reviewer:profiles!thesis_revisions_reviewed_by_fkey(*), confirmer:profiles!thesis_revisions_confirmed_by_fkey(*)'
+            )
+            .in('thesis_id', thesisIds),
         ]);
 
         setSessions((sessData || []) as SupervisionSession[]);
@@ -114,6 +130,12 @@ export function SuperviseesPage() {
           if (!defMap[r.thesis_id]) defMap[r.thesis_id] = r;
         }
         setDefenseRegs(defMap);
+
+        const revMap: Record<string, ThesisRevision> = {};
+        for (const rv of (revData || []) as ThesisRevision[]) {
+          revMap[rv.thesis_id] = rv;
+        }
+        setRevisionsByThesis(revMap);
       } else {
         const { data: sessData } = await supabase
           .from('supervision_sessions')
@@ -123,6 +145,7 @@ export function SuperviseesPage() {
         setSessions((sessData || []) as SupervisionSession[]);
         setProgressByThesis({});
         setDefenseRegs({});
+        setRevisionsByThesis({});
       }
 
       // Resolve student avatars
@@ -163,6 +186,8 @@ export function SuperviseesPage() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_progress' }, () => loadData(false))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'supervision_sessions' }, () => loadData(false))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'defense_registrations' }, () => loadData(false))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_revisions' }, () => loadData(false))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_revision_logs' }, () => loadData(false))
       .subscribe();
 
     return () => {
@@ -416,6 +441,30 @@ export function SuperviseesPage() {
               <span className="text-slate-400 font-mono">({completed} selesai)</span>
             ) : null}
           </button>
+        );
+      },
+    },
+    {
+      key: 'thesis_revision',
+      header: 'Status Revisi TA',
+      render: (r) => {
+        const rev = revisionsByThesis[r.thesis_id];
+        const status = rev?.status || 'none';
+        return (
+          <div className="flex flex-col items-start gap-1.5">
+            <StatusBadge
+              status={status}
+              customLabel={REVISION_STATUS_LABELS[status] || 'Belum Ada Revisi'}
+            />
+            <button
+              type="button"
+              onClick={() => setRevisionSup(r)}
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <Eye className="w-3 h-3 text-blue-600 dark:text-cyan-400" />
+              Revisi TA
+            </button>
+          </div>
         );
       },
     },
@@ -795,6 +844,30 @@ export function SuperviseesPage() {
           mimeType={previewDoc.mime_type}
         />
       )}
+
+      {/* Supervisor Post-Exam Revision Monitoring & Confirmation Modal */}
+      <Modal
+        open={Boolean(revisionSup)}
+        onClose={() => setRevisionSup(null)}
+        title="Status & Konfirmasi Revisi Tugas Akhir"
+        subtitle={
+          revisionSup
+            ? `${revisionSup.student?.full_name || ''} — ${revisionSup.thesis?.title || ''}`
+            : ''
+        }
+        maxWidth="xl"
+      >
+        {revisionSup && (
+          <ThesisRevisionStatusPanel
+            thesisId={revisionSup.thesis_id}
+            studentId={revisionSup.student_id}
+            studentName={revisionSup.student?.full_name}
+            mode="supervisor"
+            revision={revisionsByThesis[revisionSup.thesis_id] ?? null}
+            onUpdated={() => loadData(false)}
+          />
+        )}
+      </Modal>
     </div>
   );
 }

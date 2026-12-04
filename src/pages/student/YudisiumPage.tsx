@@ -21,8 +21,14 @@ import { TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+import { syncCompletedExamSchedules } from '../../lib/decreeService';
 import { logActivity, supabase, uploadPrivateDocument } from '../../lib/supabase';
-import { formatDate, getLetterGrade } from '../../lib/utils';
+import {
+  computeEffectiveExamStatus,
+  formatDate,
+  getLetterGrade,
+  isRevisionConfirmedOrCompleted,
+} from '../../lib/utils';
 import { PlagiarismPage } from './PlagiarismPage';
 import type {
   DefenseRegistration,
@@ -66,6 +72,7 @@ export function YudisiumPage({ onNavigate, initialTab = 'yudisium' }: YudisiumPa
     async (opts?: { silent?: boolean }) => {
       if (!profile?.id) return;
       if (!opts?.silent) setLoading(true);
+      await syncCompletedExamSchedules();
       const { data: tData } = await supabase
         .from('thesis_submissions')
         .select('*')
@@ -142,7 +149,10 @@ export function YudisiumPage({ onNavigate, initialTab = 'yudisium' }: YudisiumPa
             .maybeSingle(),
         ]);
 
-        setDefenseSchedule((sData as ExamSchedule) || null);
+        const rawSched = (sData as ExamSchedule) || null;
+        setDefenseSchedule(
+          rawSched ? { ...rawSched, status: computeEffectiveExamStatus(rawSched) } : null
+        );
         setDefenseRegistration((defRegData as DefenseRegistration) || null);
         setScores((scData || []) as ExamScore[]);
         setThesisRevision((revData as ThesisRevision) || null);
@@ -233,9 +243,9 @@ export function YudisiumPage({ onNavigate, initialTab = 'yudisium' }: YudisiumPa
     },
     {
       key: 'revisions_approved',
-      label: 'Revisi tugas akhir pasca-ujian telah disetujui penguji',
+      label: 'Revisi tugas akhir pasca-ujian telah dikonfirmasi selesai',
       met: thesisRevision
-        ? thesisRevision.status === 'approved'
+        ? isRevisionConfirmedOrCompleted(thesisRevision.status)
         : fullThesisDoc?.status === 'approved' || scores.some((s) => s.is_finalized),
       targetPage: 'thesis-revisions',
     },

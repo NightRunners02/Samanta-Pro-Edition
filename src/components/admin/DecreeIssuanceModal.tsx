@@ -7,11 +7,13 @@ import {
   downloadDecreePdf,
   formatLecturerAcademicName,
   issueOfficialDecree,
+  peekNextDecreeLetterNumber,
+  prepareOfficialDecreeDraft,
 } from '../../lib/decreeService';
 import { formatDate } from '../../lib/utils';
 import type { DecreeType, OfficialDecree, ThesisSubmission } from '../../types/database';
-import { Modal } from '../ui/Modal';
 import { DocumentViewerModal } from '../ui/DocumentViewerModal';
+import { Modal } from '../ui/Modal';
 
 interface DecreeIssuanceModalProps {
   open: boolean;
@@ -33,20 +35,31 @@ export function DecreeIssuanceModal({
   const { profile } = useAuth();
   const { showToast } = useToast();
 
-  const sortedVersions = [...existingDecrees].sort((a, b) => b.version_number - a.version_number);
-  const latest = sortedVersions.find((d) => d.is_latest) || sortedVersions[0] || null;
-  const nextVersion = latest ? latest.version_number + 1 : 1;
+  const sortedHistory = [...existingDecrees].sort((a, b) => b.version_number - a.version_number);
+  const latest = sortedHistory.find((d) => d.is_latest) || sortedHistory[0] || null;
 
   const [letterNumber, setLetterNumber] = useState('');
+  const [peekingNumber, setPeekingNumber] = useState(false);
   const [issuedDate, setIssuedDate] = useState(new Date().toISOString().slice(0, 10));
   const [issuerName, setIssuerName] = useState('');
   const [issuerTitle, setIssuerTitle] = useState('');
   const [issuerNip, setIssuerNip] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
   const [previewDecree, setPreviewDecree] = useState<OfficialDecree | null>(null);
+  const [draftPreviewUrl, setDraftPreviewUrl] = useState<string | null>(null);
+  const [loadingDraftPreview, setLoadingDraftPreview] = useState(false);
 
   useEffect(() => {
-    if (!open || !thesis) return;
+    if (!open || !thesis) {
+      setDraftPreviewUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
+
+    let cancelled = false;
     const today = new Date().toISOString().slice(0, 10);
     const prog = thesis.program || thesis.student?.program || null;
     const dept = prog?.department || thesis.student?.department || null;
@@ -55,10 +68,9 @@ export function DecreeIssuanceModal({
     setLetterNumber(
       buildDefaultLetterNumber({
         decreeType,
+        facultyCode: dept?.code,
         programCode: prog?.code,
         issuedDate: today,
-        thesisId: thesis.id,
-        versionNumber: nextVersion,
       })
     );
     setIssuerName(
@@ -66,11 +78,61 @@ export function DecreeIssuanceModal({
         dept?.dean_name ||
         (profile ? formatLecturerAcademicName(profile) : 'Dekan Fakultas')
     );
-    setIssuerTitle(
-      latest?.issuer_title || `Dekan ${dept?.name || 'Fakultas Akademik'}`
-    );
+    setIssuerTitle(latest?.issuer_title || `Dekan ${dept?.name || 'Fakultas Akademik'}`);
     setIssuerNip(latest?.issuer_nip ?? profile?.nim_nip ?? '');
-  }, [open, thesis?.id, decreeType, nextVersion]);
+
+    setPeekingNumber(true);
+    peekNextDecreeLetterNumber({
+      decreeType,
+      thesisId: thesis.id,
+      issuedDate: today,
+      facultyCode: dept?.code,
+      programCode: prog?.code,
+    }).then((nextNo) => {
+      if (!cancelled) {
+        setLetterNumber(nextNo);
+        setPeekingNumber(false);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, thesis?.id, decreeType]);
+
+  useEffect(() => {
+    return () => {
+      if (draftPreviewUrl) URL.revokeObjectURL(draftPreviewUrl);
+    };
+  }, [draftPreviewUrl]);
+
+  const handlePreviewDraft = async () => {
+    if (!thesis || !profile) return;
+    setLoadingDraftPreview(true);
+    const { draft, error } = await prepareOfficialDecreeDraft({
+      thesisId: thesis.id,
+      decreeType,
+      actorProfileId: profile.id,
+      isAdminAction: true,
+      customLetterNumber: letterNumber,
+      customIssuedDate: issuedDate,
+      customIssuerName: issuerName,
+      customIssuerTitle: issuerTitle,
+      customIssuerNip: issuerNip.trim() || null,
+    });
+    setLoadingDraftPreview(false);
+
+    if (error || !draft) {
+      showToast('Gagal membuat pratinjau SK', 'error', error || 'Periksa kelengkapan data penugasan.');
+      return;
+    }
+
+    const blobUrl = URL.createObjectURL(draft.pdfBlob);
+    setDraftPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return blobUrl;
+    });
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -96,8 +158,9 @@ export function DecreeIssuanceModal({
       return;
     }
 
+    const docLabel = decreeType === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji';
     showToast(
-      `${decreeType === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji'} v${nextVersion} berhasil diterbitkan`,
+      latest ? `${docLabel} berhasil diterbitkan ulang` : `${docLabel} berhasil diterbitkan`,
       'success'
     );
     onIssued();
@@ -107,11 +170,11 @@ export function DecreeIssuanceModal({
   const titleLabel =
     decreeType === 'sk_pembimbing'
       ? latest
-        ? `Terbitkan Ulang SK Pembimbing (v${nextVersion})`
-        : 'Terbitkan SK Pembimbing (v1)'
+        ? 'Terbitkan Ulang SK Pembimbing'
+        : 'Terbitkan SK Pembimbing'
       : latest
-        ? `Terbitkan Ulang SK Penguji (v${nextVersion})`
-        : 'Terbitkan SK Penguji (v1)';
+        ? 'Terbitkan Ulang SK Penguji'
+        : 'Terbitkan SK Penguji';
 
   return (
     <>
@@ -133,7 +196,7 @@ export function DecreeIssuanceModal({
               <div>
                 <p className="font-semibold">Perubahan Data Penugasan Terdeteksi</p>
                 <p className="mt-0.5">
-                  Data penugasan telah diperbarui setelah penerbitan SK sebelumnya (v{latest.version_number}). Terbitkan versi baru (v{nextVersion}) agar file PDF resmi mahasiswa tersinkronisasi.
+                  Data penugasan atau jadwal telah diperbarui setelah penerbitan SK sebelumnya. Terbitkan ulang SK dengan nomor surat baru agar dokumen resmi mahasiswa tersinkronisasi dan SK sebelumnya dinonaktifkan sebagai arsip.
                 </p>
               </div>
             </div>
@@ -141,7 +204,12 @@ export function DecreeIssuanceModal({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
-              <label className="block font-medium mb-1">Nomor Surat *</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block font-medium">Nomor Surat *</label>
+                {peekingNumber && (
+                  <span className="text-[10px] text-slate-400 font-mono">Menyiapkan nomor...</span>
+                )}
+              </div>
               <input
                 type="text"
                 required
@@ -156,7 +224,21 @@ export function DecreeIssuanceModal({
                 type="date"
                 required
                 value={issuedDate}
-                onChange={(e) => setIssuedDate(e.target.value)}
+                onChange={(e) => {
+                  const nextDate = e.target.value;
+                  setIssuedDate(nextDate);
+                  if (thesis && nextDate) {
+                    const prog = thesis.program || thesis.student?.program || null;
+                    const dept = prog?.department || thesis.student?.department || null;
+                    peekNextDecreeLetterNumber({
+                      decreeType,
+                      thesisId: thesis.id,
+                      issuedDate: nextDate,
+                      facultyCode: dept?.code,
+                      programCode: prog?.code,
+                    }).then((nextNo) => setLetterNumber(nextNo));
+                  }
+                }}
                 className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
             </div>
@@ -192,32 +274,36 @@ export function DecreeIssuanceModal({
             </div>
           </div>
 
-          {sortedVersions.length > 0 && (
+          {sortedHistory.length > 0 && (
             <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 bg-slate-50/70 dark:bg-slate-950/40">
               <p className="font-semibold flex items-center gap-1.5 text-slate-700 dark:text-slate-200">
                 <History className="w-3.5 h-3.5 text-blue-600" />
-                Riwayat Versi SK Tersimpan ({sortedVersions.length})
+                Riwayat Penerbitan SK ({sortedHistory.length})
               </p>
-              <div className="divide-y divide-slate-200/70 dark:divide-slate-800">
-                {sortedVersions.map((ver) => (
-                  <div key={ver.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="divide-y divide-slate-200/70 dark:divide-slate-800 max-h-44 overflow-y-auto">
+                {sortedHistory.map((item) => (
+                  <div key={item.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <p className="font-mono font-medium">
-                        v{ver.version_number} · {ver.letter_number}{' '}
-                        {ver.is_latest && (
+                        {item.letter_number}{' '}
+                        {item.is_latest ? (
                           <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400">
-                            Aktif
+                            SK Aktif
+                          </span>
+                        ) : (
+                          <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+                            Arsip Sebelumnya
                           </span>
                         )}
                       </p>
                       <p className="text-[11px] text-slate-500">
-                        Diterbitkan {formatDate(ver.issued_date)} · {ver.issuer_name}
+                        Diterbitkan {formatDate(item.issued_date)} · {item.issuer_name}
                       </p>
                     </div>
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setPreviewDecree(ver)}
+                        onClick={() => setPreviewDecree(item)}
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100"
                       >
                         <Eye className="w-3 h-3" />
@@ -225,7 +311,7 @@ export function DecreeIssuanceModal({
                       </button>
                       <button
                         type="button"
-                        onClick={() => downloadDecreePdf(ver)}
+                        onClick={() => downloadDecreePdf(item)}
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100"
                       >
                         <Download className="w-3 h-3" />
@@ -238,29 +324,64 @@ export function DecreeIssuanceModal({
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
             <button
               type="button"
-              onClick={onClose}
-              className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700"
+              disabled={loadingDraftPreview || submitting || peekingNumber}
+              onClick={handlePreviewDraft}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
             >
-              Batal
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="inline-flex items-center gap-1.5 px-4 py-2 font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-50"
-            >
-              {submitting ? (
+              {loadingDraftPreview ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <FileBadge2 className="w-3.5 h-3.5" />
+                <Eye className="w-3.5 h-3.5" />
               )}
-              {latest ? `Terbitkan Ulang SK (v${nextVersion})` : 'Terbitkan & Simpan PDF (v1)'}
+              Pratinjau PDF
             </button>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={submitting || peekingNumber}
+                className="inline-flex items-center gap-1.5 px-4 py-2 font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-50"
+              >
+                {submitting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileBadge2 className="w-3.5 h-3.5" />
+                )}
+                {latest ? 'Konfirmasi & Terbitkan Ulang SK' : 'Konfirmasi & Terbitkan SK'}
+              </button>
+            </div>
           </div>
         </form>
       </Modal>
+
+      {draftPreviewUrl && (
+        <Modal
+          open={Boolean(draftPreviewUrl)}
+          onClose={() => {
+            if (draftPreviewUrl) URL.revokeObjectURL(draftPreviewUrl);
+            setDraftPreviewUrl(null);
+          }}
+          title={`Pratinjau Draf ${decreeType === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji'} — ${letterNumber}`}
+          subtitle="Pratinjau ini belum menerbitkan SK atau mengunci nomor surat secara permanen."
+          maxWidth="xl"
+        >
+          <iframe
+            src={draftPreviewUrl}
+            title="Pratinjau Draf SK"
+            className="w-full h-[68vh] rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950"
+          />
+        </Modal>
+      )}
 
       {previewDecree && (
         <DocumentViewerModal

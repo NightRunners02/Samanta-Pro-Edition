@@ -22,8 +22,9 @@ import { TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+import { syncCompletedExamSchedules } from '../../lib/decreeService';
 import { logActivity, supabase, uploadPrivateDocument } from '../../lib/supabase';
-import { formatDateTime } from '../../lib/utils';
+import { computeEffectiveExamStatus, formatDateTime } from '../../lib/utils';
 import type {
   DefenseRegistration,
   ExamSchedule,
@@ -32,6 +33,7 @@ import type {
   PlagiarismCheck,
   Program,
   ThesisDocument,
+  ThesisRevision,
   ThesisSubmission,
 } from '../../types/database';
 
@@ -52,6 +54,7 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
   const [defenseRegistration, setDefenseRegistration] = useState<DefenseRegistration | null>(null);
   const [scores, setScores] = useState<ExamScore[]>([]);
   const [fullThesisDoc, setFullThesisDoc] = useState<ThesisDocument | null>(null);
+  const [thesisRevision, setThesisRevision] = useState<ThesisRevision | null>(null);
   const [record, setRecord] = useState<PlagiarismCheck | null>(null);
   const [graduation, setGraduation] = useState<GraduationRecord | null>(null);
   const [reportDoc, setReportDoc] = useState<ThesisDocument | null>(null);
@@ -65,6 +68,7 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
     async (opts?: { silent?: boolean }) => {
       if (!profile?.id) return;
       if (!opts?.silent) setLoading(true);
+      await syncCompletedExamSchedules();
 
       const [{ data: tData }, { data: pData }] = await Promise.all([
         supabase
@@ -89,6 +93,7 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
           { data: schedData },
           { data: defRegData },
           { data: scoreData },
+          { data: revData },
           { data: fullDocData },
           { data: gradData },
         ] = await Promise.all([
@@ -115,6 +120,7 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
             .limit(1)
             .maybeSingle(),
           supabase.from('exam_scores').select('*').eq('thesis_id', currentThesis.id),
+          supabase.from('thesis_revisions').select('*').eq('thesis_id', currentThesis.id).maybeSingle(),
           supabase
             .from('thesis_documents')
             .select('*')
@@ -133,10 +139,14 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
         ]);
 
         const currentRecord = (plagData as PlagiarismCheck) || null;
+        const rawSched = (schedData as ExamSchedule) || null;
         setRecord(currentRecord);
-        setDefenseSchedule((schedData as ExamSchedule) || null);
+        setDefenseSchedule(
+          rawSched ? { ...rawSched, status: computeEffectiveExamStatus(rawSched) } : null
+        );
         setDefenseRegistration((defRegData as DefenseRegistration) || null);
         setScores((scoreData || []) as ExamScore[]);
+        setThesisRevision((revData as ThesisRevision) || null);
         setFullThesisDoc((fullDocData as ThesisDocument) || null);
         setGraduation((gradData as GraduationRecord) || null);
 
@@ -166,6 +176,7 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
         setDefenseSchedule(null);
         setDefenseRegistration(null);
         setScores([]);
+        setThesisRevision(null);
         setFullThesisDoc(null);
         setGraduation(null);
         setReportDoc(null);
@@ -356,6 +367,7 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
             defenseRegistration={defenseRegistration}
             scores={scores}
             fullThesisDoc={fullThesisDoc}
+            thesisRevision={thesisRevision}
             plagiarism={record}
             graduation={graduation}
             onNavigate={onNavigate}

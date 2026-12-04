@@ -155,3 +155,64 @@ export function exportToCsv(filename: string, rows: Array<Record<string, unknown
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+
+export function normalizeTimeWithSeconds(timeStr?: string | null): string {
+  if (!timeStr) return '00:00:00';
+  const clean = timeStr.trim();
+  const parts = clean.split(':');
+  const hh = (parts[0] || '00').padStart(2, '0');
+  const mm = (parts[1] || '00').padStart(2, '0');
+  const ss = (parts[2] || '00').slice(0, 2).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function parseJakartaDateTimeMs(dateStr?: string | null, timeStr?: string | null): number | null {
+  if (!dateStr) return null;
+  const datePart = dateStr.slice(0, 10);
+  const timePart = normalizeTimeWithSeconds(timeStr);
+  const ms = Date.parse(`${datePart}T${timePart}+07:00`);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+export function hasExamEndedWib(examDate?: string | null, endTime?: string | null): boolean {
+  const endMs = parseJakartaDateTimeMs(examDate, endTime);
+  if (endMs === null) return false;
+  return Date.now() >= endMs;
+}
+
+export function computeEffectiveExamStatus(
+  schedule?: {
+    status?: 'scheduled' | 'ongoing' | 'completed' | 'cancelled' | 'rescheduled' | string | null;
+    exam_date?: string | null;
+    end_time?: string | null;
+  } | null
+): 'scheduled' | 'ongoing' | 'completed' | 'cancelled' | 'rescheduled' {
+  const rawStatus = (schedule?.status || 'scheduled') as
+    | 'scheduled'
+    | 'ongoing'
+    | 'completed'
+    | 'cancelled'
+    | 'rescheduled';
+  if (rawStatus === 'cancelled' || rawStatus === 'completed') return rawStatus;
+  if (hasExamEndedWib(schedule?.exam_date, schedule?.end_time)) return 'completed';
+  return rawStatus;
+}
+
+export const REVISION_STATUS_LABELS: Record<string, string> = {
+  none: 'Belum Ada Revisi',
+  pending: 'Menunggu Revisi Mahasiswa',
+  submitted: 'Revisi Dikirim',
+  under_review: 'Menunggu Pemeriksaan',
+  needs_revision: 'Perlu Revisi Kembali',
+  confirmed: 'Revisi Dikonfirmasi',
+  approved: 'Revisi Dikonfirmasi',
+  completed: 'Selesai',
+};
+
+export function isRevisionConfirmedOrCompleted(status?: string | null): boolean {
+  return status === 'confirmed' || status === 'approved' || status === 'completed';
+}
+
+export function sanitizeReadableFileName(name: string): string {
+  return name.replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim();
+}

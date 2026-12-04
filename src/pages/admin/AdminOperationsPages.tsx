@@ -430,7 +430,7 @@ export function SupervisorAssignmentPage() {
       if (decreeErr) {
         showToast('Pembimbing disimpan, namun penerbitan SK gagal', 'warning', decreeErr);
       } else {
-        showToast('Dosen pembimbing ditetapkan & SK Pembimbing (v1) otomatis diterbitkan', 'success');
+        showToast('Dosen pembimbing ditetapkan & SK Pembimbing otomatis diterbitkan', 'success');
       }
       await loadData();
     } else {
@@ -438,7 +438,7 @@ export function SupervisorAssignmentPage() {
       showToast(
         'Dosen pembimbing diperbarui',
         'info',
-        'Silakan terbitkan ulang SK Pembimbing agar versi PDF terbaru tersimpan.'
+        'Silakan terbitkan ulang SK Pembimbing agar dokumen resmi terbaru tersimpan.'
       );
       await loadData();
       setDecreeModalThesis(savedThesis);
@@ -491,7 +491,7 @@ export function SupervisorAssignmentPage() {
         return (
           <div className="space-y-0.5">
             <p className="font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-              v{latest.version_number} · {latest.letter_number}
+              {latest.letter_number}
             </p>
             {latest.needs_reissue && (
               <p className="text-[10px] font-medium text-amber-700 dark:text-amber-400 flex items-center gap-1">

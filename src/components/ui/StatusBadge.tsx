@@ -25,7 +25,7 @@ const STATUS_CONFIG: Record<
   requested: { label: 'Diajukan', colorClass: 'text-amber-700 dark:text-amber-400', icon: 'clock' },
   waiting_review: { label: 'Menunggu Pemeriksaan', colorClass: 'text-blue-700 dark:text-blue-400', icon: 'clock' },
   submitted: { label: 'Menunggu Pemeriksaan', colorClass: 'text-blue-700 dark:text-blue-400', icon: 'clock' },
-  under_review: { label: 'Dalam Pemeriksaan', colorClass: 'text-cyan-700 dark:text-cyan-400', icon: 'spin' },
+  under_review: { label: 'Menunggu Pemeriksaan', colorClass: 'text-cyan-700 dark:text-cyan-400', icon: 'spin' },
   under_verification: { label: 'Sedang Diverifikasi', colorClass: 'text-cyan-700 dark:text-cyan-400', icon: 'spin' },
   verification: { label: 'Verifikasi Admin', colorClass: 'text-cyan-700 dark:text-cyan-400', icon: 'spin' },
   waiting_confirmation: { label: 'Menunggu Konfirmasi', colorClass: 'text-cyan-700 dark:text-cyan-400', icon: 'spin' },
@@ -35,7 +35,7 @@ const STATUS_CONFIG: Record<
   ongoing: { label: 'Berlangsung', colorClass: 'text-cyan-700 dark:text-cyan-400', icon: 'spin' },
   needs_revision: { label: 'Perlu Revisi', colorClass: 'text-amber-700 dark:text-amber-400', icon: 'alert' },
   revision_required: { label: 'Perlu Revisi', colorClass: 'text-amber-700 dark:text-amber-400', icon: 'alert' },
-  confirmed: { label: 'Dikonfirmasi', colorClass: 'text-emerald-700 dark:text-emerald-400', icon: 'check' },
+  confirmed: { label: 'Revisi Dikonfirmasi', colorClass: 'text-emerald-700 dark:text-emerald-400', icon: 'check' },
   approved: { label: 'Disetujui', colorClass: 'text-emerald-700 dark:text-emerald-400', icon: 'check' },
   completed: { label: 'Selesai', colorClass: 'text-emerald-700 dark:text-emerald-400', icon: 'check' },
   graduated: { label: 'Lulus / Selesai', colorClass: 'text-emerald-700 dark:text-emerald-400', icon: 'check' },
@@ -51,7 +51,15 @@ const STATUS_CONFIG: Record<
   upload_terbuka: { label: 'Upload Terbuka', colorClass: 'text-emerald-700 dark:text-emerald-400', icon: 'check' },
 };
 
-export function StatusBadge({ status, className }: { status?: string | null; className?: string }) {
+export function StatusBadge({
+  status,
+  customLabel,
+  className,
+}: {
+  status?: string | null;
+  customLabel?: string;
+  className?: string;
+}) {
   const key = (status || 'pending').toLowerCase();
   const cfg = STATUS_CONFIG[key] || {
     label: key.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
@@ -69,7 +77,7 @@ export function StatusBadge({ status, className }: { status?: string | null; cla
       {cfg.icon === 'calendar' && <CalendarClock className="w-3.5 h-3.5 shrink-0" />}
       {cfg.icon === 'spin' && <Loader2 className="w-3.5 h-3.5 shrink-0" />}
       {cfg.icon === 'lock' && <Lock className="w-3.5 h-3.5 shrink-0" />}
-      <span>{cfg.label}</span>
+      <span>{customLabel || cfg.label}</span>
     </span>
   );
 }

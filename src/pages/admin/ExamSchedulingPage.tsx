@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CalendarPlus,
@@ -16,9 +16,14 @@ import { Modal } from '../../components/ui/Modal';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
-import { ensureInitialDecreeIfEligible, issueOfficialDecree } from '../../lib/decreeService';
+import {
+  ensureInitialDecreeIfEligible,
+  formatLecturerAcademicName,
+  issueOfficialDecree,
+  syncCompletedExamSchedules,
+} from '../../lib/decreeService';
 import { logActivity, sendNotification, supabase } from '../../lib/supabase';
-import { formatDate, formatDateTime } from '../../lib/utils';
+import { computeEffectiveExamStatus, formatDate, formatDateTime } from '../../lib/utils';
 import type {
   DefenseChecklistItem,
   DefenseChecklistLog,
@@ -594,15 +599,17 @@ export function ExamSchedulingPage() {
   const [startTime, setStartTime] = useState('09:00');
   const [endTime, setEndTime] = useState('10:30');
   const [roomName, setRoomName] = useState('');
-  const [chairId, setChairId] = useState('');
   const [examiner1Id, setExaminer1Id] = useState('');
   const [examiner2Id, setExaminer2Id] = useState('');
   const [conflicts, setConflicts] = useState<Array<{ conflict_type: string; conflict_detail: string }>>([]);
   const [saving, setSaving] = useState(false);
   const [decreeModalThesis, setDecreeModalThesis] = useState<ThesisSubmission | null>(null);
+  const autoIssuedCompletedRef = useRef<Set<string>>(new Set());
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const loadData = useCallback(async (withLoader = true) => {
+    if (withLoader) setLoading(true);
+    await syncCompletedExamSchedules();
+
     const [{ data: schedData }, { data: thData }, { data: lecData }, { data: supData }, { data: defData }, { data: decData }] =
       await Promise.all([
         supabase
@@ -636,23 +643,77 @@ export function ExamSchedulingPage() {
           .eq('decree_type', 'sk_penguji')
           .order('version_number', { ascending: false }),
       ]);
-    setSchedules((schedData || []) as ExamSchedule[]);
+
+    const normalizedSchedules = ((schedData || []) as ExamSchedule[]).map((s) => ({
+      ...s,
+      status: computeEffectiveExamStatus(s),
+    }));
+    const currentDecrees = (decData || []) as OfficialDecree[];
+
+    setSchedules(normalizedSchedules);
     setTheses((thData || []) as ThesisSubmission[]);
     setLecturers((lecData || []) as Profile[]);
     setSupervisorPairs((supData || []) as ThesisSupervisor[]);
     setDefenseRegs((defData || []) as DefenseRegistration[]);
-    setDecrees((decData || []) as OfficialDecree[]);
-    setLoading(false);
-  }, []);
+    setDecrees(currentDecrees);
+    if (withLoader) setLoading(false);
+
+    // Auto-issue SK Penguji once when an exam schedule reaches Selesai (completed) and has no active SK yet
+    const completedNeedingSk = normalizedSchedules.filter((s) => {
+      const hasValidExaminer = (s.examiners || []).some((e) => Boolean(e.lecturer_id));
+      const alreadyHasSk = currentDecrees.some((d) => d.thesis_id === s.thesis_id && d.is_latest);
+      return (
+        s.status === 'completed' &&
+        hasValidExaminer &&
+        !alreadyHasSk &&
+        !autoIssuedCompletedRef.current.has(s.thesis_id)
+      );
+    });
+
+    if (completedNeedingSk.length > 0) {
+      let anyCreated = false;
+      for (const sched of completedNeedingSk) {
+        autoIssuedCompletedRef.current.add(sched.thesis_id);
+        const created = await ensureInitialDecreeIfEligible({
+          thesisId: sched.thesis_id,
+          decreeType: 'sk_penguji',
+          actorProfileId: profile?.id || null,
+          isAdminAction: true,
+        });
+        if (created) anyCreated = true;
+      }
+      if (anyCreated) {
+        const { data: refreshedDec } = await supabase
+          .from('official_decrees')
+          .select('*')
+          .eq('decree_type', 'sk_penguji')
+          .order('version_number', { ascending: false });
+        if (refreshedDec) {
+          setDecrees(refreshedDec as OfficialDecree[]);
+        }
+      }
+    }
+  }, [profile?.id]);
 
   useEffect(() => {
     loadData();
+    const timer = window.setInterval(() => {
+      loadData(false);
+    }, 30000);
+    const onFocus = () => loadData(false);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
   }, [loadData]);
 
   const supervisorIdsForThesis = new Set(
     supervisorPairs.filter((s) => s.thesis_id === thesisId).map((s) => s.lecturer_id)
   );
   const eligibleExaminers = lecturers.filter((l) => !supervisorIdsForThesis.has(l.id));
+  const selectedExaminer1 = lecturers.find((l) => l.id === examiner1Id) || null;
+  const selectedExaminer2 = lecturers.find((l) => l.id === examiner2Id) || null;
 
   const checkConflicts = useCallback(async () => {
     const selectedThesis = theses.find((t) => t.id === thesisId);
@@ -660,7 +721,7 @@ export function ExamSchedulingPage() {
       setConflicts([]);
       return;
     }
-    const lecIds = [chairId, examiner1Id, examiner2Id].filter(Boolean);
+    const lecIds = [examiner1Id, examiner2Id].filter(Boolean);
     const { data } = await supabase.rpc('check_exam_schedule_conflicts', {
       p_exam_date: examDate,
       p_start_time: startTime,
@@ -671,7 +732,7 @@ export function ExamSchedulingPage() {
       p_exclude_schedule_id: editing?.id || null,
     });
     setConflicts((data || []) as Array<{ conflict_type: string; conflict_detail: string }>);
-  }, [theses, thesisId, examDate, startTime, endTime, roomName, chairId, examiner1Id, examiner2Id, editing]);
+  }, [theses, thesisId, examDate, startTime, endTime, roomName, examiner1Id, examiner2Id, editing]);
 
   useEffect(() => {
     if (modalOpen) checkConflicts();
@@ -682,12 +743,28 @@ export function ExamSchedulingPage() {
     const selectedThesis = theses.find((t) => t.id === thesisId);
     if (!profile || !selectedThesis) return;
 
+    if (!examiner1Id) {
+      showToast('Penguji 1 wajib dipilih', 'warning', 'Tentukan minimal Dosen Penguji 1 sebelum menyimpan jadwal.');
+      return;
+    }
+
+    if (examiner2Id && examiner2Id === examiner1Id) {
+      showToast('Penguji 1 dan Penguji 2 tidak boleh sama', 'warning', 'Pilih dosen penguji yang berbeda atau kosongkan Penguji 2.');
+      return;
+    }
+
     if (conflicts.length > 0) {
       showToast('Terdeteksi bentrok jadwal', 'error', conflicts[0].conflict_detail);
       return;
     }
 
     setSaving(true);
+    const nextComputedStatus = computeEffectiveExamStatus({
+      status: editing ? 'rescheduled' : 'scheduled',
+      exam_date: examDate,
+      end_time: endTime,
+    });
+
     const payload = {
       thesis_id: selectedThesis.id,
       student_id: selectedThesis.student_id,
@@ -696,7 +773,7 @@ export function ExamSchedulingPage() {
       start_time: startTime,
       end_time: endTime,
       room_name: roomName.trim(),
-      status: editing ? 'rescheduled' : 'scheduled',
+      status: nextComputedStatus,
       created_by: profile.id,
     };
 
@@ -711,11 +788,30 @@ export function ExamSchedulingPage() {
     }
 
     await supabase.from('examiner_assignments').delete().eq('schedule_id', saved.id);
-    const examinerRows = [
-      chairId && { schedule_id: saved.id, thesis_id: selectedThesis.id, lecturer_id: chairId, examiner_role: 'chair', assigned_by: profile.id },
-      examiner1Id && { schedule_id: saved.id, thesis_id: selectedThesis.id, lecturer_id: examiner1Id, examiner_role: 'examiner_1', assigned_by: profile.id },
-      examiner2Id && { schedule_id: saved.id, thesis_id: selectedThesis.id, lecturer_id: examiner2Id, examiner_role: 'examiner_2', assigned_by: profile.id },
-    ].filter(Boolean);
+    const examinerRows: Array<{
+      schedule_id: string;
+      thesis_id: string;
+      lecturer_id: string;
+      examiner_role: 'examiner_1' | 'examiner_2';
+      assigned_by: string;
+    }> = [
+      {
+        schedule_id: saved.id,
+        thesis_id: selectedThesis.id,
+        lecturer_id: examiner1Id,
+        examiner_role: 'examiner_1',
+        assigned_by: profile.id,
+      },
+    ];
+    if (examiner2Id) {
+      examinerRows.push({
+        schedule_id: saved.id,
+        thesis_id: selectedThesis.id,
+        lecturer_id: examiner2Id,
+        examiner_role: 'examiner_2',
+        assigned_by: profile.id,
+      });
+    }
 
     if (examinerRows.length > 0) {
       await supabase.from('examiner_assignments').insert(examinerRows);
@@ -724,16 +820,16 @@ export function ExamSchedulingPage() {
     await sendNotification({
       userId: selectedThesis.student_id,
       title: editing ? 'Perubahan Jadwal Ujian TA' : 'Jadwal Ujian Tugas Akhir Ditetapkan',
-      message: `${formatDate(examDate)} pukul ${startTime}–${endTime} di ${roomName}.`,
+      message: `${formatDate(examDate)} pukul ${startTime}–${endTime} WIB di ${roomName}.`,
       category: 'schedule',
       entityType: 'exam_schedules',
       entityId: saved.id,
     });
-    for (const lid of [chairId, examiner1Id, examiner2Id].filter(Boolean)) {
+    for (const lid of [examiner1Id, examiner2Id].filter(Boolean)) {
       await sendNotification({
         userId: lid,
         title: 'Penugasan Penguji Ujian Tugas Akhir',
-        message: `Mahasiswa: ${selectedThesis.student?.full_name} · ${formatDate(examDate)} (${startTime}–${endTime}) di ${roomName}.`,
+        message: `Mahasiswa: ${selectedThesis.student?.full_name} · ${formatDate(examDate)} (${startTime}–${endTime} WIB) di ${roomName}.`,
         category: 'schedule',
       });
     }
@@ -762,7 +858,7 @@ export function ExamSchedulingPage() {
         if (decErr) {
           showToast('Jadwal disimpan, namun penerbitan SK Penguji gagal', 'warning', decErr);
         } else {
-          showToast('Jadwal Ujian TA disimpan & SK Penguji (v1) otomatis diterbitkan', 'success');
+          showToast('Jadwal Ujian TA disimpan & SK Penguji otomatis diterbitkan', 'success');
         }
         await loadData();
         return;
@@ -829,18 +925,33 @@ export function ExamSchedulingPage() {
     {
       key: 'examiners',
       header: 'Penguji',
-      render: (r) => (
-        <div className="text-[11px] space-y-0.5">
-          {(r.examiners || []).map((ex) => (
-            <p key={ex.id}>{ex.lecturer?.full_name}</p>
-          ))}
-        </div>
-      ),
+      render: (r) => {
+        const validExaminers = (r.examiners || []).filter((ex) => Boolean(ex.lecturer_id && ex.lecturer?.full_name));
+        if (validExaminers.length === 0) {
+          return <span className="text-[11px] text-slate-400">Belum ditetapkan</span>;
+        }
+        return (
+          <div className="text-[11px] space-y-0.5">
+            {validExaminers.map((ex) => (
+              <p key={ex.id}>
+                <span className="text-slate-400">
+                  {ex.examiner_role === 'examiner_1'
+                    ? 'Penguji 1:'
+                    : ex.examiner_role === 'examiner_2'
+                      ? 'Penguji 2:'
+                      : 'Penguji:'}
+                </span>{' '}
+                {formatLecturerAcademicName(ex.lecturer)}
+              </p>
+            ))}
+          </div>
+        );
+      },
     },
     {
       key: 'status',
       header: 'Status',
-      render: (r) => <StatusBadge status={r.status} />,
+      render: (r) => <StatusBadge status={computeEffectiveExamStatus(r)} />,
     },
     {
       key: 'actions',
@@ -859,7 +970,7 @@ export function ExamSchedulingPage() {
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
               >
                 <FileBadge2 className="w-3.5 h-3.5 text-blue-600" />
-                {latestSk?.needs_reissue ? 'Terbitkan Ulang SK' : latestSk ? `SK v${latestSk.version_number}` : 'Terbitkan SK'}
+                {latestSk?.needs_reissue ? 'Terbitkan Ulang SK' : latestSk ? 'Kelola SK' : 'Terbitkan SK'}
               </button>
             )}
             <button
@@ -871,11 +982,10 @@ export function ExamSchedulingPage() {
                 setStartTime(r.start_time.slice(0, 5));
                 setEndTime(r.end_time.slice(0, 5));
                 setRoomName(r.room_name);
-                const ch = r.examiners?.find((e) => e.examiner_role === 'chair');
                 const e1 = r.examiners?.find((e) => e.examiner_role === 'examiner_1');
+                const ch = r.examiners?.find((e) => e.examiner_role === 'chair');
                 const e2 = r.examiners?.find((e) => e.examiner_role === 'examiner_2');
-                setChairId(ch?.lecturer_id || '');
-                setExaminer1Id(e1?.lecturer_id || '');
+                setExaminer1Id(e1?.lecturer_id || ch?.lecturer_id || '');
                 setExaminer2Id(e2?.lecturer_id || '');
                 setModalOpen(true);
               }}
@@ -902,7 +1012,7 @@ export function ExamSchedulingPage() {
         <div>
           <h1 className="text-xl font-bold tracking-tight">Penjadwalan Ujian Tugas Akhir</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Atur jadwal Ujian Tugas Akhir dan Dewan Penguji dengan deteksi otomatis bentrok ruangan, penguji, dan mahasiswa.
+            Atur jadwal Ujian Tugas Akhir dan Dewan Penguji. Status otomatis berubah menjadi Selesai setelah waktu ujian berakhir (WIB) dan SK Penguji diterbitkan otomatis.
           </p>
         </div>
         <button
@@ -911,7 +1021,6 @@ export function ExamSchedulingPage() {
             setEditing(null);
             setThesisId(theses[0]?.id || '');
             setRoomName('Ruang Ujian TA 1');
-            setChairId('');
             setExaminer1Id('');
             setExaminer2Id('');
             setModalOpen(true);
@@ -1005,7 +1114,7 @@ export function ExamSchedulingPage() {
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="block font-medium mb-1">Mulai *</label>
+                <label className="block font-medium mb-1">Mulai (WIB) *</label>
                 <input
                   type="time"
                   required
@@ -1015,7 +1124,7 @@ export function ExamSchedulingPage() {
                 />
               </div>
               <div>
-                <label className="block font-medium mb-1">Selesai *</label>
+                <label className="block font-medium mb-1">Selesai (WIB) *</label>
                 <input
                   type="time"
                   required
@@ -1025,44 +1134,68 @@ export function ExamSchedulingPage() {
                 />
               </div>
             </div>
+
             <div>
-              <label className="block font-medium mb-1">Ketua Penguji (Role Penguji)</label>
+              <label className="block font-medium mb-1">Penguji 1 *</label>
               <select
-                value={chairId}
-                onChange={(e) => setChairId(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              >
-                <option value="">-- Pilih Ketua --</option>
-                {eligibleExaminers.map((l) => (
-                  <option key={l.id} value={l.id}>{l.full_name}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block font-medium mb-1">Penguji 1 (Role Penguji)</label>
-              <select
+                required
                 value={examiner1Id}
-                onChange={(e) => setExaminer1Id(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setExaminer1Id(val);
+                  if (val && examiner2Id === val) {
+                    setExaminer2Id('');
+                  }
+                }}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               >
                 <option value="">-- Pilih Penguji 1 --</option>
-                {eligibleExaminers.filter((l) => l.id !== chairId).map((l) => (
-                  <option key={l.id} value={l.id}>{l.full_name}</option>
+                {eligibleExaminers.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {formatLecturerAcademicName(l)} ({l.nim_nip || 'NIP -'})
+                  </option>
                 ))}
               </select>
+              {selectedExaminer1 && (
+                <div className="mt-1.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 px-2.5 py-1.5 text-[11px] space-y-0.5">
+                  <p className="font-semibold text-slate-800 dark:text-slate-100">
+                    {formatLecturerAcademicName(selectedExaminer1)}
+                  </p>
+                  <p className="font-mono text-slate-500">
+                    NIP/NIDN: {selectedExaminer1.nim_nip || '—'}
+                    {selectedExaminer1.research_field ? ` · ${selectedExaminer1.research_field}` : ''}
+                  </p>
+                </div>
+              )}
             </div>
-            <div className="sm:col-span-2">
+
+            <div>
               <label className="block font-medium mb-1">Penguji 2 (Opsional)</label>
               <select
                 value={examiner2Id}
                 onChange={(e) => setExaminer2Id(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               >
-                <option value="">-- Pilih Penguji 2 --</option>
-                {eligibleExaminers.filter((l) => l.id !== chairId && l.id !== examiner1Id).map((l) => (
-                  <option key={l.id} value={l.id}>{l.full_name}</option>
-                ))}
+                <option value="">-- Tidak Ada Penguji 2 --</option>
+                {eligibleExaminers
+                  .filter((l) => l.id !== examiner1Id)
+                  .map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {formatLecturerAcademicName(l)} ({l.nim_nip || 'NIP -'})
+                    </option>
+                  ))}
               </select>
+              {selectedExaminer2 && (
+                <div className="mt-1.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 px-2.5 py-1.5 text-[11px] space-y-0.5">
+                  <p className="font-semibold text-slate-800 dark:text-slate-100">
+                    {formatLecturerAcademicName(selectedExaminer2)}
+                  </p>
+                  <p className="font-mono text-slate-500">
+                    NIP/NIDN: {selectedExaminer2.nim_nip || '—'}
+                    {selectedExaminer2.research_field ? ` · ${selectedExaminer2.research_field}` : ''}
+                  </p>
+                </div>
+              )}
             </div>
           </div>
 
@@ -1076,7 +1209,7 @@ export function ExamSchedulingPage() {
             </button>
             <button
               type="submit"
-              disabled={saving || conflicts.length > 0}
+              disabled={saving || conflicts.length > 0 || !examiner1Id}
               className="inline-flex items-center gap-1.5 px-4 py-2 font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-50"
             >
               {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -1092,7 +1225,7 @@ export function ExamSchedulingPage() {
         thesis={decreeModalThesis}
         decreeType="sk_penguji"
         existingDecrees={decreeModalThesis ? decrees.filter((d) => d.thesis_id === decreeModalThesis.id) : []}
-        onIssued={loadData}
+        onIssued={() => loadData(false)}
       />
     </div>
   );
@@ -1138,7 +1271,15 @@ export function ExaminerManagementPage() {
     {
       key: 'role',
       header: 'Peran',
-      render: (r) => <span className="capitalize">{r.examiner_role.replace(/_/g, ' ')}</span>,
+      render: (r) => (
+        <span>
+          {r.examiner_role === 'examiner_1'
+            ? 'Penguji 1'
+            : r.examiner_role === 'examiner_2'
+              ? 'Penguji 2'
+              : 'Penguji'}
+        </span>
+      ),
     },
     {
       key: 'student',
@@ -1173,7 +1314,7 @@ export function ExaminerManagementPage() {
         return (
           <div className="space-y-0.5">
             <span className="font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-              v{latest.version_number} · {latest.letter_number}
+              {latest.letter_number}
             </span>
             {latest.needs_reissue && (
               <p className="text-[10px] text-amber-700 dark:text-amber-400 flex items-center gap-1">
@@ -1211,7 +1352,7 @@ export function ExaminerManagementPage() {
       <div>
         <h1 className="text-xl font-bold tracking-tight">Examiner Management</h1>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          Rekap penugasan ketua dan anggota tim penguji serta penerbitan SK Penguji Sidang Akhir.
+          Rekap penugasan dewan penguji serta penerbitan SK Penguji Ujian Tugas Akhir.
         </p>
       </div>
       <DataTable data={assignments} columns={columns} keyField={(r) => r.id} loading={loading} />

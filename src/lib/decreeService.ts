@@ -1,5 +1,6 @@
 import { generateOfficialDecreePdf } from './decreePdf';
 import { logActivity, sendNotification, supabase } from './supabase';
+import { sanitizeReadableFileName } from './utils';
 import type {
   AcademicPeriod,
   DecreePersonSnapshot,
@@ -16,6 +17,8 @@ import type {
   ThesisSubmission,
   ThesisSupervisor,
 } from '../types/database';
+
+const ROMAN_MONTHS = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
 
 export function formatLecturerAcademicName(lecturer?: Partial<Profile> | null): string {
   if (!lecturer?.full_name) return 'Dosen Terdaftar';
@@ -45,7 +48,9 @@ export function isExaminerDecreeEligible(
   if (!defenseSchedule || defenseSchedule.exam_type !== 'defense' || defenseSchedule.status === 'cancelled') {
     return false;
   }
-  const hasExaminers = examiners.some((e) => e.schedule_id === defenseSchedule.id);
+  const hasExaminers = examiners.some(
+    (e) => e.schedule_id === defenseSchedule.id && Boolean(e.lecturer_id)
+  );
   if (!hasExaminers) return false;
   if (!defenseReg) return true;
   return ['approved', 'scheduled', 'completed'].includes(defenseReg.status);
@@ -69,43 +74,116 @@ export function buildExaminerAssignmentHash(
   examiners: ExaminerAssignment[]
 ): string {
   const sortedEx = examiners
-    .filter((e) => e.schedule_id === schedule.id)
+    .filter((e) => e.schedule_id === schedule.id && Boolean(e.lecturer_id))
     .sort((a, b) => a.examiner_role.localeCompare(b.examiner_role) || a.lecturer_id.localeCompare(b.lecturer_id))
     .map((e) => `${e.examiner_role}:${e.lecturer_id}`)
     .join('|');
-  return `${thesis.title.trim()}::${schedule.exam_date}::${schedule.start_time}::${schedule.room_name}::${sortedEx}`;
+  return `${thesis.title.trim()}::${schedule.exam_date}::${schedule.start_time}::${schedule.end_time}::${schedule.room_name}::${sortedEx}`;
 }
 
 export function buildDefaultLetterNumber(params: {
-  decreeType: DecreeType;
+  decreeType?: DecreeType;
   programCode?: string | null;
+  facultyCode?: string | null;
+  institutionCode?: string | null;
   issuedDate?: string;
-  thesisId: string;
-  versionNumber: number;
+  sequenceNumber?: number;
+  thesisId?: string;
+  versionNumber?: number;
 }): string {
-  const year = (params.issuedDate || new Date().toISOString().slice(0, 10)).slice(0, 4);
-  const code = (params.programCode || 'TA').toUpperCase();
-  const shortSeq = params.thesisId.replace(/-/g, '').slice(0, 4).toUpperCase();
-  const prefix = params.decreeType === 'sk_pembimbing' ? 'SK-PEMB' : 'SK-PENG';
-  return params.versionNumber > 1
-    ? `${shortSeq}/${prefix}/${code}/${year}/V${params.versionNumber}`
-    : `${shortSeq}/${prefix}/${code}/${year}`;
+  const dateStr = params.issuedDate || new Date().toISOString().slice(0, 10);
+  const parsed = new Date(dateStr);
+  const year = !Number.isNaN(parsed.getTime()) ? String(parsed.getFullYear()) : dateStr.slice(0, 4);
+  const monthRoman = !Number.isNaN(parsed.getTime())
+    ? ROMAN_MONTHS[parsed.getMonth()] || 'I'
+    : 'I';
+  const faculty = (params.facultyCode || params.programCode || 'FT').replace(/[^a-zA-Z0-9]/g, '').toUpperCase() || 'FT';
+  const inst = (params.institutionCode || 'TAFLOW').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8) || 'TAFLOW';
+  const seq = String(Math.max(1, params.sequenceNumber || 1)).padStart(3, '0');
+  return `SK/${faculty}/${inst}/${seq}/${monthRoman}/${year}`;
+}
+
+export async function peekNextDecreeLetterNumber(params: {
+  decreeType: DecreeType;
+  thesisId: string;
+  issuedDate?: string;
+  facultyCode?: string | null;
+  programCode?: string | null;
+}): Promise<string> {
+  const issuedDate = params.issuedDate || new Date().toISOString().slice(0, 10);
+  const { data, error } = await supabase.rpc('peek_next_decree_letter_number', {
+    p_decree_type: params.decreeType,
+    p_thesis_id: params.thesisId,
+    p_issued_date: issuedDate,
+  });
+
+  if (!error && typeof data === 'string' && data.trim()) {
+    return data.trim();
+  }
+
+  // Fallback read-only query (never burns a sequence number)
+  const year = issuedDate.slice(0, 4);
+  const [{ count }, { data: existingRows }, { data: settingsRaw }] = await Promise.all([
+    supabase
+      .from('official_decrees')
+      .select('id', { count: 'exact', head: true })
+      .gte('issued_date', `${year}-01-01`)
+      .lte('issued_date', `${year}-12-31`),
+    supabase.from('official_decrees').select('letter_number'),
+    supabase.from('system_settings').select('app_name').limit(1).maybeSingle(),
+  ]);
+
+  const usedSet = new Set(
+    ((existingRows || []) as Array<{ letter_number: string }>).map((r) => r.letter_number)
+  );
+  const instCode = ((settingsRaw as { app_name?: string } | null)?.app_name || 'TAFLOW')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toUpperCase()
+    .slice(0, 8);
+
+  let seq = (count || 0) + 1;
+  let candidate = buildDefaultLetterNumber({
+    decreeType: params.decreeType,
+    facultyCode: params.facultyCode,
+    programCode: params.programCode,
+    institutionCode: instCode,
+    issuedDate,
+    sequenceNumber: seq,
+  });
+  while (usedSet.has(candidate)) {
+    seq += 1;
+    candidate = buildDefaultLetterNumber({
+      decreeType: params.decreeType,
+      facultyCode: params.facultyCode,
+      programCode: params.programCode,
+      institutionCode: instCode,
+      issuedDate,
+      sequenceNumber: seq,
+    });
+  }
+  return candidate;
+}
+
+export async function syncCompletedExamSchedules(): Promise<number> {
+  const { data, error } = await supabase.rpc('sync_completed_exam_schedules');
+  if (error) return 0;
+  return typeof data === 'number' ? data : 0;
 }
 
 function mapExaminerRoleLabel(role: ExaminerAssignment['examiner_role']): string {
   switch (role) {
-    case 'chair':
-      return 'Ketua Dewan Penguji';
     case 'examiner_1':
-      return 'Anggota Penguji I';
+      return 'Penguji 1';
     case 'examiner_2':
-      return 'Anggota Penguji II';
+      return 'Penguji 2';
+    case 'chair':
+      return 'Penguji';
     case 'supervisor_1':
       return 'Pembimbing I';
     case 'supervisor_2':
       return 'Pembimbing II';
     default:
-      return 'Anggota Penguji';
+      return 'Penguji';
   }
 }
 
@@ -122,9 +200,27 @@ export interface IssueDecreeOptions {
   notifyStudent?: boolean;
 }
 
-export async function issueOfficialDecree(
+export interface DecreeDraftResult {
+  pdfBlob: Blob;
+  letterNumber: string;
+  issuedDate: string;
+  issuerName: string;
+  issuerTitle: string;
+  issuerNip: string | null;
+  institutionName: string;
+  facultyName: string;
+  programName: string;
+  student: Profile;
+  thesis: ThesisSubmission;
+  nextVersion: number;
+  assignmentHash: string;
+  snapshot: OfficialDecreeSnapshot;
+  fileName: string;
+}
+
+export async function prepareOfficialDecreeDraft(
   options: IssueDecreeOptions
-): Promise<{ data: OfficialDecree | null; error: string | null }> {
+): Promise<{ draft: DecreeDraftResult | null; existingLatest: OfficialDecree | null; error: string | null }> {
   const {
     thesisId,
     decreeType,
@@ -135,10 +231,8 @@ export async function issueOfficialDecree(
     customIssuerName,
     customIssuerTitle,
     customIssuerNip,
-    notifyStudent = true,
   } = options;
 
-  // 1. Load complete contextual records from Supabase
   const [{ data: thesisRaw, error: thError }, { data: settingsRaw }, { data: existingVersions }] =
     await Promise.all([
       supabase
@@ -158,7 +252,7 @@ export async function issueOfficialDecree(
     ]);
 
   if (thError || !thesisRaw) {
-    return { data: null, error: thError?.message || 'Data Tugas Akhir tidak ditemukan.' };
+    return { draft: null, existingLatest: null, error: thError?.message || 'Data Tugas Akhir tidak ditemukan.' };
   }
 
   const thesis = thesisRaw as ThesisSubmission & {
@@ -168,7 +262,19 @@ export async function issueOfficialDecree(
   };
   const student = thesis.student;
   if (!student) {
-    return { data: null, error: 'Profil mahasiswa tidak ditemukan.' };
+    return { draft: null, existingLatest: null, error: 'Profil mahasiswa tidak ditemukan.' };
+  }
+
+  const versions = (existingVersions || []) as OfficialDecree[];
+  const existingLatest = versions.find((v) => v.is_latest) || versions[0] || null;
+  const nextVersion = versions.length > 0 ? Math.max(...versions.map((v) => v.version_number)) + 1 : 1;
+
+  if (!isAdminAction && versions.length > 0) {
+    return {
+      draft: null,
+      existingLatest,
+      error: 'Perubahan data penugasan harus melalui proses penerbitan ulang oleh admin.',
+    };
   }
 
   const settings = (settingsRaw as SystemSettings | null) || null;
@@ -186,17 +292,6 @@ export async function issueOfficialDecree(
     period = (activePer as AcademicPeriod | null) || null;
   }
 
-  const versions = (existingVersions || []) as OfficialDecree[];
-  const nextVersion = versions.length > 0 ? Math.max(...versions.map((v) => v.version_number)) + 1 : 1;
-
-  if (!isAdminAction && versions.length > 0) {
-    return {
-      data: versions[0],
-      error: 'Perubahan data penugasan harus melalui proses penerbitan ulang oleh admin.',
-    };
-  }
-
-  // 2. Validate workflow requirements & build snapshot
   let assignmentHash = '';
   const snapshot: OfficialDecreeSnapshot = {
     student_name: student.full_name,
@@ -204,7 +299,7 @@ export async function issueOfficialDecree(
     thesis_title: thesis.title,
     period_name: period?.name || 'Periode Akademik Berjalan',
     academic_year: period?.academic_year || String(new Date().getFullYear()),
-    faculty_code: department?.code || 'FAK',
+    faculty_code: department?.code || 'FT',
     program_degree: program?.degree_level || 'S1',
   };
 
@@ -219,7 +314,8 @@ export async function issueOfficialDecree(
     const supervisors = (supData || []) as ThesisSupervisor[];
     if (!isSupervisorDecreeEligible(thesis, supervisors)) {
       return {
-        data: null,
+        draft: null,
+        existingLatest: null,
         error: 'SK Pembimbing belum memenuhi syarat (Judul harus Approved dan Dosen Pembimbing ditetapkan).',
       };
     }
@@ -230,7 +326,7 @@ export async function issueOfficialDecree(
         lecturer_id: s.lecturer_id,
         full_name: formatLecturerAcademicName(s.lecturer),
         nim_nip: s.lecturer?.nim_nip || null,
-        role_label: s.supervisor_role === 'primary' ? 'Pembimbing I (Utama)' : 'Pembimbing II',
+        role_label: s.supervisor_role === 'primary' ? 'Pembimbing 1' : 'Pembimbing 2',
         position: s.lecturer?.position || null,
         research_field: s.lecturer?.research_field || null,
       })
@@ -257,19 +353,22 @@ export async function issueOfficialDecree(
 
     const defenseReg = (defRegRaw as DefenseRegistration | null) || null;
     const defenseSchedule = (defSchedRaw as (ExamSchedule & { examiners?: ExaminerAssignment[] }) | null) || null;
-    const examiners = (defenseSchedule?.examiners || []) as ExaminerAssignment[];
+    const examiners = ((defenseSchedule?.examiners || []) as ExaminerAssignment[]).filter(
+      (ex) => Boolean(ex.lecturer_id && ex.lecturer?.full_name)
+    );
 
     if (!isExaminerDecreeEligible(thesis, defenseReg, defenseSchedule, examiners) || !defenseSchedule) {
       return {
-        data: null,
+        draft: null,
+        existingLatest: null,
         error: 'SK Penguji belum memenuhi syarat (Dosen Penguji sidang harus ditetapkan dan disetujui admin).',
       };
     }
 
     const roleOrder: Record<ExaminerAssignment['examiner_role'], number> = {
-      chair: 1,
-      examiner_1: 2,
-      examiner_2: 3,
+      examiner_1: 1,
+      examiner_2: 2,
+      chair: 3,
       supervisor_1: 4,
       supervisor_2: 5,
     };
@@ -294,20 +393,20 @@ export async function issueOfficialDecree(
     );
   }
 
-  // 3. Prepare formal decree metadata & generate valid A4 PDF Blob
   const issuedDate = customIssuedDate || new Date().toISOString().slice(0, 10);
   const institutionName = settings?.app_name?.trim() || 'TAFlow Academic';
   const facultyName = department?.name || 'Fakultas Akademik';
   const programName = program?.name || 'Program Studi';
+
   const letterNumber =
     customLetterNumber?.trim() ||
-    buildDefaultLetterNumber({
+    (await peekNextDecreeLetterNumber({
       decreeType,
-      programCode: program?.code,
-      issuedDate,
       thesisId,
-      versionNumber: nextVersion,
-    });
+      issuedDate,
+      facultyCode: department?.code,
+      programCode: program?.code,
+    }));
 
   let actorProfile: Profile | null = null;
   if (actorProfileId) {
@@ -326,7 +425,8 @@ export async function issueOfficialDecree(
   const issuerTitle = customIssuerTitle?.trim() || `Dekan ${facultyName}`;
   const issuerNip = customIssuerNip !== undefined ? customIssuerNip : actorProfile?.nim_nip || null;
 
-  const verificationCode = `${thesis.id.slice(0, 4)}-${decreeType === 'sk_pembimbing' ? 'PB' : 'PG'}-V${nextVersion}`.toUpperCase();
+  const seqSuffix = letterNumber.split('/')[3] || thesis.id.slice(0, 4).toUpperCase();
+  const verificationCode = `${thesis.id.slice(0, 4)}-${decreeType === 'sk_pembimbing' ? 'PB' : 'PG'}-${seqSuffix}`.toUpperCase();
 
   const pdfBlob = generateOfficialDecreePdf({
     decreeType,
@@ -344,98 +444,189 @@ export async function issueOfficialDecree(
     verificationCode,
   });
 
-  // 4. Upload to private Supabase Storage bucket 'official-decrees'
-  const safeNim = (student.nim_nip || student.id.slice(0, 8)).replace(/[^a-zA-Z0-9_-]/g, '_');
-  const labelPrefix = decreeType === 'sk_pembimbing' ? 'SK_Pembimbing' : 'SK_Penguji';
-  const fileName = `${labelPrefix}_${safeNim}_v${nextVersion}.pdf`;
-  const filePath = `${student.id}/${decreeType}/${Date.now()}_v${nextVersion}_${fileName}`;
-  const pdfFile = new File([pdfBlob], fileName, { type: 'application/pdf' });
+  const labelPrefix = decreeType === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji';
+  const cleanStudentName = sanitizeReadableFileName(student.full_name || 'Mahasiswa');
+  const fileName = `${labelPrefix} - ${cleanStudentName}.pdf`;
 
-  const { error: uploadError } = await supabase.storage
-    .from('official-decrees')
-    .upload(filePath, pdfFile, {
-      cacheControl: '3600',
-      upsert: false,
-      contentType: 'application/pdf',
+  return {
+    draft: {
+      pdfBlob,
+      letterNumber,
+      issuedDate,
+      issuerName,
+      issuerTitle,
+      issuerNip,
+      institutionName,
+      facultyName,
+      programName,
+      student,
+      thesis,
+      nextVersion,
+      assignmentHash,
+      snapshot,
+      fileName,
+    },
+    existingLatest,
+    error: null,
+  };
+}
+
+export async function issueOfficialDecree(
+  options: IssueDecreeOptions
+): Promise<{ data: OfficialDecree | null; error: string | null }> {
+  const maxAttempts = options.customLetterNumber?.trim() ? 1 : 3;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const { draft, existingLatest, error: prepErr } = await prepareOfficialDecreeDraft(options);
+    if (existingLatest && !options.isAdminAction) {
+      return { data: existingLatest, error: null };
+    }
+    if (prepErr || !draft) {
+      return { data: null, error: prepErr || 'Gagal menyiapkan dokumen SK.' };
+    }
+
+    const randHex = Math.random().toString(36).slice(2, 8);
+    const storageSlug = options.decreeType === 'sk_pembimbing' ? 'SK_Pembimbing' : 'SK_Penguji';
+    const filePath = `${draft.student.id}/${options.decreeType}/${Date.now()}_${randHex}_${storageSlug}.pdf`;
+    const pdfFile = new File([draft.pdfBlob], draft.fileName, { type: 'application/pdf' });
+
+    const { error: uploadError } = await supabase.storage
+      .from('official-decrees')
+      .upload(filePath, pdfFile, {
+        cacheControl: '3600',
+        upsert: false,
+        contentType: 'application/pdf',
+      });
+
+    // If Storage upload fails, abort immediately — NO sequence number is burned!
+    if (uploadError) {
+      return { data: null, error: uploadError.message };
+    }
+
+    const { data: rpcInserted, error: rpcErr } = await supabase.rpc('save_official_decree', {
+      p_thesis_id: options.thesisId,
+      p_student_id: draft.student.id,
+      p_decree_type: options.decreeType,
+      p_letter_number: draft.letterNumber,
+      p_issued_date: draft.issuedDate,
+      p_issued_by: options.actorProfileId || null,
+      p_issuer_name: draft.issuerName,
+      p_issuer_title: draft.issuerTitle,
+      p_issuer_nip: draft.issuerNip,
+      p_institution_name: draft.institutionName,
+      p_faculty_name: draft.facultyName,
+      p_program_name: draft.programName,
+      p_version_number: draft.nextVersion,
+      p_assignment_hash: draft.assignmentHash,
+      p_snapshot_data: draft.snapshot,
+      p_bucket_name: 'official-decrees',
+      p_file_path: filePath,
+      p_file_name: draft.fileName,
+      p_file_size: pdfFile.size,
     });
 
-  if (uploadError) {
-    return { data: null, error: uploadError.message };
-  }
+    if (rpcErr) {
+      // Remove orphaned storage blob if DB commit rejected (e.g., concurrent conflict)
+      await supabase.storage.from('official-decrees').remove([filePath]);
 
-  // 5. Mark older versions non-latest (only possible when admin reissues)
-  if (nextVersion > 1) {
-    const { error: updatePrevErr } = await supabase
-      .from('official_decrees')
-      .update({ is_latest: false, needs_reissue: false })
-      .eq('thesis_id', thesisId)
-      .eq('decree_type', decreeType)
-      .eq('is_latest', true);
+      if (rpcErr.message.includes('LETTER_NUMBER_CONFLICT') && attempt < maxAttempts - 1) {
+        continue;
+      }
 
-    if (updatePrevErr) {
-      return { data: null, error: updatePrevErr.message };
+      // Fallback if save_official_decree RPC has not been applied yet on DB
+      if (rpcErr.message.includes('Could not find the function') || rpcErr.code === 'PGRST202') {
+        const { error: reuploadErr } = await supabase.storage
+          .from('official-decrees')
+          .upload(filePath, pdfFile, { cacheControl: '3600', upsert: false, contentType: 'application/pdf' });
+        if (reuploadErr) return { data: null, error: reuploadErr.message };
+
+        if (draft.nextVersion > 1) {
+          await supabase
+            .from('official_decrees')
+            .update({ is_latest: false, needs_reissue: false })
+            .eq('thesis_id', options.thesisId)
+            .eq('decree_type', options.decreeType)
+            .eq('is_latest', true);
+        }
+
+        const { data: fallbackInserted, error: fallbackErr } = await supabase
+          .from('official_decrees')
+          .insert({
+            thesis_id: options.thesisId,
+            student_id: draft.student.id,
+            decree_type: options.decreeType,
+            letter_number: draft.letterNumber,
+            issued_date: draft.issuedDate,
+            issued_by: options.actorProfileId || null,
+            issuer_name: draft.issuerName,
+            issuer_title: draft.issuerTitle,
+            issuer_nip: draft.issuerNip,
+            institution_name: draft.institutionName,
+            faculty_name: draft.facultyName,
+            program_name: draft.programName,
+            version_number: draft.nextVersion,
+            is_latest: true,
+            needs_reissue: false,
+            assignment_hash: draft.assignmentHash,
+            snapshot_data: draft.snapshot,
+            bucket_name: 'official-decrees',
+            file_path: filePath,
+            file_name: draft.fileName,
+            file_size: pdfFile.size,
+          })
+          .select('*')
+          .single();
+
+        if (fallbackErr || !fallbackInserted) {
+          return { data: null, error: fallbackErr?.message || 'Gagal menyimpan data SK.' };
+        }
+        return await finalizeDecreeNotifications(
+          fallbackInserted as OfficialDecree,
+          draft,
+          options
+        );
+      }
+
+      return { data: null, error: rpcErr.message };
     }
+
+    const inserted = rpcInserted as OfficialDecree;
+    return await finalizeDecreeNotifications(inserted, draft, options);
   }
 
-  // 6. Insert permanent Official Decree record
-  const { data: inserted, error: insertError } = await supabase
-    .from('official_decrees')
-    .insert({
-      thesis_id: thesisId,
-      student_id: student.id,
-      decree_type: decreeType,
-      letter_number: letterNumber,
-      issued_date: issuedDate,
-      issued_by: actorProfileId,
-      issuer_name: issuerName,
-      issuer_title: issuerTitle,
-      issuer_nip: issuerNip,
-      institution_name: institutionName,
-      faculty_name: facultyName,
-      program_name: programName,
-      version_number: nextVersion,
-      is_latest: true,
-      needs_reissue: false,
-      assignment_hash: assignmentHash,
-      snapshot_data: snapshot,
-      bucket_name: 'official-decrees',
-      file_path: filePath,
-      file_name: fileName,
-      file_size: pdfFile.size,
-    })
-    .select('*')
-    .single();
+  return { data: null, error: 'Gagal mendapatkan nomor surat unik setelah beberapa percobaan.' };
+}
 
-  if (insertError) {
-    return { data: null, error: insertError.message };
-  }
-
-  if (notifyStudent) {
-    const docLabel = decreeType === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji';
+async function finalizeDecreeNotifications(
+  inserted: OfficialDecree,
+  draft: DecreeDraftResult,
+  options: IssueDecreeOptions
+): Promise<{ data: OfficialDecree; error: null }> {
+  if (options.notifyStudent ?? true) {
+    const docLabel = options.decreeType === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji';
     await sendNotification({
-      userId: student.id,
-      title: `${docLabel} ${nextVersion > 1 ? `(v${nextVersion}) ` : ''}Tersedia`,
-      message: `${docLabel} Nomor ${letterNumber} telah diterbitkan dan tersedia di section Berkas Pendukung pada Dashboard Mahasiswa.`,
+      userId: draft.student.id,
+      title: draft.nextVersion > 1 ? `${docLabel} Diperbarui` : `${docLabel} Tersedia`,
+      message: `${docLabel} Nomor ${inserted.letter_number} telah diterbitkan dan tersedia di section Berkas Pendukung pada Dashboard Mahasiswa.`,
       category: 'document',
       entityType: 'official_decrees',
       entityId: inserted.id,
     });
   }
 
-  if (isAdminAction) {
+  if (options.isAdminAction) {
     await logActivity(
-      nextVersion > 1 ? `reissue_${decreeType}` : `issue_${decreeType}`,
+      draft.nextVersion > 1 ? `reissue_${options.decreeType}` : `issue_${options.decreeType}`,
       'official_decrees',
       inserted.id,
       {
-        letter_number: letterNumber,
-        version_number: nextVersion,
-        thesis_id: thesisId,
+        letter_number: inserted.letter_number,
+        thesis_id: options.thesisId,
       }
     );
   }
 
-  return { data: inserted as OfficialDecree, error: null };
+  return { data: inserted, error: null };
 }
 
 export async function ensureInitialDecreeIfEligible(params: {
@@ -449,6 +640,7 @@ export async function ensureInitialDecreeIfEligible(params: {
     .select('*')
     .eq('thesis_id', params.thesisId)
     .eq('decree_type', params.decreeType)
+    .eq('is_latest', true)
     .order('version_number', { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -480,8 +672,16 @@ export async function downloadDecreePdf(decree: OfficialDecree): Promise<{ error
   const pdfBlob = new Blob([blob], { type: 'application/pdf' });
   const objectUrl = URL.createObjectURL(pdfBlob);
   const anchor = document.createElement('a');
+  const docPrefix = decree.decree_type === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji';
+  const studentName = sanitizeReadableFileName(decree.snapshot_data?.student_name || '');
+  const cleanDownloadName = studentName
+    ? `${docPrefix} - ${studentName}.pdf`
+    : decree.file_name?.endsWith('.pdf')
+      ? decree.file_name
+      : `${docPrefix}.pdf`;
+
   anchor.href = objectUrl;
-  anchor.download = decree.file_name?.endsWith('.pdf') ? decree.file_name : `${decree.file_name || 'SK_Resmi'}.pdf`;
+  anchor.download = cleanDownloadName;
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);

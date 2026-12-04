@@ -287,7 +287,15 @@ export interface ThesisProgress {
   approver?: Profile | null;
 }
 
-export type ThesisRevisionStatus = 'pending' | 'submitted' | 'needs_revision' | 'approved';
+export type ThesisRevisionStatus =
+  | 'none'
+  | 'pending'
+  | 'submitted'
+  | 'under_review'
+  | 'needs_revision'
+  | 'confirmed'
+  | 'approved'
+  | 'completed';
 
 export interface ThesisRevision {
   id: string;
@@ -297,14 +305,32 @@ export interface ThesisRevision {
   document_id: string | null;
   student_notes: string | null;
   examiner_notes: string | null;
+  supervisor_notes?: string | null;
   reviewed_by: string | null;
+  confirmed_by?: string | null;
   status: ThesisRevisionStatus;
   submitted_at: string | null;
   reviewed_at: string | null;
+  confirmed_at?: string | null;
   created_at: string;
   updated_at: string;
   document?: ThesisDocument | null;
   reviewer?: Profile | null;
+  confirmer?: Profile | null;
+}
+
+export interface ThesisRevisionLog {
+  id: string;
+  revision_id: string;
+  thesis_id: string;
+  student_id: string;
+  previous_status: string | null;
+  new_status: string;
+  actor_id: string | null;
+  actor_name: string | null;
+  actor_role: string | null;
+  notes: string | null;
+  created_at: string;
 }
 
 export interface SupervisionSession {
