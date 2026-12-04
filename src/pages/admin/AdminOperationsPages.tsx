@@ -300,7 +300,7 @@ export function SupervisorAssignmentPage() {
       supabase
         .from('profiles')
         .select('*')
-        .in('role_code', ['supervisor', 'examiner'])
+        .eq('role_code', 'supervisor')
         .eq('is_active', true)
         .order('full_name'),
       supabase

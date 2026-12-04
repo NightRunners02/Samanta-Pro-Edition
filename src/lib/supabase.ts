@@ -91,6 +91,8 @@ export function getBucketForCategory(category: DocumentCategory): string {
       return 'seminar-documents';
     case 'defense_document':
       return 'defense-documents';
+    case 'thesis_revision':
+      return 'thesis-documents';
     case 'plagiarism_report':
       return 'plagiarism-documents';
     case 'graduation_document':

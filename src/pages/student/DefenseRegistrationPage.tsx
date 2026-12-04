@@ -11,7 +11,7 @@ import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { logActivity, supabase, uploadPrivateDocument } from '../../lib/supabase';
-import { formatDate, getLetterGrade } from '../../lib/utils';
+import { formatDate, getLetterGrade, isChapterConfirmed } from '../../lib/utils';
 import type {
   DefenseRegistration,
   ExamSchedule,
@@ -201,7 +201,7 @@ export function DefenseRegistrationPage() {
     };
   }, [profile?.id, loadData]);
 
-  const approvedChapters = chapters.filter((c) => c.status === 'approved').length;
+  const approvedChapters = chapters.filter((c) => isChapterConfirmed(c.status)).length;
   const completedGuidance = sessions.filter((s) => s.status === 'completed').length;
   const minGuidance = program?.min_guidance_sessions ?? 8;
   const minSks = program?.min_sks ?? systemSettings?.default_min_sks ?? 110;
@@ -336,9 +336,9 @@ export function DefenseRegistrationPage() {
     <div className="space-y-6 max-w-7xl">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold tracking-tight">Pendaftaran Sidang Akhir & Hasil Penilaian</h1>
+          <h1 className="text-xl font-bold tracking-tight">Pendaftaran Ujian Tugas Akhir</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Periksa kelengkapan persyaratan sidang, jadwal penguji, dan nilai evaluasi akhir Anda.
+            Periksa kelengkapan persyaratan ujian akhir, unggah naskah lengkap beserta berkas pendukung, dan pantau status verifikasi.
           </p>
         </div>
         {registration && <StatusBadge status={registration.status} />}
@@ -348,7 +348,7 @@ export function DefenseRegistrationPage() {
         <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 p-4 flex items-start gap-3 text-xs">
           <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
           <div>
-            <p className="font-semibold text-amber-900 dark:text-amber-200">Catatan Verifikasi Sidang</p>
+            <p className="font-semibold text-amber-900 dark:text-amber-200">Catatan Verifikasi Pendaftaran Ujian</p>
             <p className="text-amber-800 dark:text-amber-300 mt-0.5">{registration.admin_notes}</p>
           </div>
         </div>
@@ -357,9 +357,9 @@ export function DefenseRegistrationPage() {
       {/* Checklist Persyaratan Dinamis */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold">Checklist Persyaratan Sidang Akhir</h2>
+          <h2 className="text-sm font-semibold">Checklist Persyaratan Ujian Tugas Akhir</h2>
           <span className="text-xs font-mono tabular-nums text-slate-500">
-            Bab Disetujui: {approvedChapters}/5 · Bimbingan: {completedGuidance}/{minGuidance}
+            Bab Dikonfirmasi: {approvedChapters}/5 · Bimbingan: {completedGuidance}/{minGuidance}
           </span>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

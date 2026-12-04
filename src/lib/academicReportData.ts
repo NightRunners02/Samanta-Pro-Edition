@@ -1,7 +1,7 @@
 import type { ReportSummaryStat, ReportType } from './academicReportPdf';
 import { formatLecturerAcademicName } from './decreeService';
 import { supabase } from './supabase';
-import { formatDate, formatDateTime, getLetterGrade } from './utils';
+import { formatDate, formatDateTime, getLetterGrade, isChapterConfirmed } from './utils';
 import type {
   DefenseRegistration,
   ExamSchedule,
@@ -254,7 +254,7 @@ export async function fetchAcademicReportData(
             chaps.length > 0
               ? Math.round(chaps.reduce((s, c) => s + (c.progress_percent || 0), 0) / 5)
               : 0;
-          const approvedCount = chaps.filter((c) => c.status === 'approved').length;
+          const approvedCount = chaps.filter((c) => isChapterConfirmed(c.status)).length;
           const latestChapUpdate = chaps.reduce(
             (latest, c) => (c.updated_at > latest ? c.updated_at : latest),
             d.updated_at
@@ -285,8 +285,8 @@ export async function fetchAcademicReportData(
     stats = [
       { label: 'Total Mahasiswa TA', value: String(rows.length), hint: 'Data tugas akhir tercatat', accent: 'blue' },
       { label: 'Rata-Rata Progres', value: `${avgAll}%`, hint: 'Akumulasi Bab 1 sampai Bab 5', accent: 'cyan' },
-      { label: 'Lulus Bab 1–3', value: String(bab13Done), hint: 'Siap Seminar Proposal', accent: 'amber' },
-      { label: 'Selesai Bab 1–5', value: String(bab15Done), hint: 'Seluruh bab disetujui', accent: 'emerald' },
+      { label: 'Lulus Bab 1–3', value: String(bab13Done), hint: 'Progres Bab 1–3 telah dikonfirmasi', accent: 'amber' },
+      { label: 'Selesai Bab 1–5', value: String(bab15Done), hint: 'Seluruh bab dikonfirmasi', accent: 'emerald' },
     ];
   } else if (reportType === 'seminars') {
     const [{ data: semData }, { data: supData }, { data: schedData }] = await Promise.all([

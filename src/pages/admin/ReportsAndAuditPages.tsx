@@ -949,7 +949,7 @@ export function SystemSettingsPage() {
               checked={form.notification_settings?.notify_on_schedule ?? true}
               onChange={(e) => setForm({ ...form, notification_settings: { ...form.notification_settings, notify_on_schedule: e.target.checked } })}
             />
-            <span>Kirim notifikasi otomatis saat jadwal seminar/sidang dibuat atau diubah</span>
+            <span>Kirim notifikasi otomatis saat jadwal ujian tugas akhir dibuat atau diubah</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer text-amber-700 dark:text-amber-400 font-medium">
             <input

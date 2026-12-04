@@ -2,26 +2,36 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
+  CheckCircle2,
   Eye,
   EyeOff,
+  KeyRound,
   Loader2,
   Moon,
   RefreshCw,
+  ShieldCheck,
   Sun,
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useToast } from '../../contexts/ToastContext';
+import {
+  evaluatePasswordStrength,
+  getOrCreateResetClientKey,
+  getPasswordValidationError,
+} from '../../lib/passwordPolicy';
 import { formatSupabaseError, supabase } from '../../lib/supabase';
 import type { Department, Program } from '../../types/database';
 
 type AuthView = 'login' | 'register' | 'forgot' | 'reset';
+type RecoveryStage = 'identify' | 'new_password' | 'done';
+type RecoveryAccountType = 'student' | 'lecturer';
 
 export function AuthPages() {
   const {
     signInWithIdentifier,
     signUpStudent,
-    sendPasswordReset,
     updatePassword,
     isPasswordRecovery,
     systemSettings,
@@ -47,10 +57,27 @@ export function AuthPages() {
   const [regPassword, setRegPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
 
-  // Forgot / Reset state
-  const [forgotEmail, setForgotEmail] = useState('');
+  // 3-Stage Account Recovery state (NIM/NIDN/NIP + Nama Lengkap, tanpa email/OTP)
+  const [recoveryStage, setRecoveryStage] = useState<RecoveryStage>('identify');
+  const [recoveryAccountType, setRecoveryAccountType] = useState<RecoveryAccountType>('student');
+  const [recoveryIdentifier, setRecoveryIdentifier] = useState('');
+  const [recoveryFullName, setRecoveryFullName] = useState('');
+  const [challengeId, setChallengeId] = useState('');
+  const [challengeQuestion, setChallengeQuestion] = useState('');
+  const [challengeAnswer, setChallengeAnswer] = useState('');
+  const [loadingChallenge, setLoadingChallenge] = useState(false);
+  const [honeypot, setHoneypot] = useState('');
+  const [recoveryToken, setRecoveryToken] = useState('');
+  const [verifiedAccount, setVerifiedAccount] = useState<{
+    fullName: string;
+    identifier: string;
+    accountType: RecoveryAccountType;
+  } | null>(null);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showNewPass, setShowNewPass] = useState(false);
+  const [showConfirmNewPass, setShowConfirmNewPass] = useState(false);
 
   // Reference options from DB
   const [departments, setDepartments] = useState<Department[]>([]);
@@ -165,27 +192,177 @@ export function AuthPages() {
     showToast('Pendaftaran berhasil', 'success', 'Selamat datang di TAFlow.');
   };
 
-  const handleForgot = async (e: React.FormEvent) => {
+  const loadChallenge = useCallback(async () => {
+    setLoadingChallenge(true);
+    setChallengeAnswer('');
+    const { data, error } = await supabase.rpc('create_password_reset_challenge');
+    setLoadingChallenge(false);
+    if (error || !data) {
+      setChallengeId('');
+      setChallengeQuestion('');
+      setRecoveryError(
+        formatSupabaseError(error, 'Gagal memuat verifikasi keamanan. Pastikan migrasi database terbaru sudah dijalankan.')
+      );
+      return;
+    }
+    const payload = data as { challenge_id?: string; question?: string };
+    setChallengeId(payload.challenge_id || '');
+    setChallengeQuestion(payload.question || '');
+  }, []);
+
+  const openForgotFlow = () => {
+    setRecoveryStage('identify');
+    setRecoveryAccountType('student');
+    setRecoveryIdentifier(identifier.trim());
+    setRecoveryFullName('');
+    setRecoveryToken('');
+    setVerifiedAccount(null);
+    setNewPassword('');
+    setConfirmNewPassword('');
+    setShowNewPass(false);
+    setShowConfirmNewPass(false);
+    setHoneypot('');
+    setRecoveryError(null);
+    setView('forgot');
+    void loadChallenge();
+  };
+
+  const handleIdentifyAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!forgotEmail.trim()) {
-      showToast('Masukkan email akademik Anda', 'warning');
+    setRecoveryError(null);
+
+    if (honeypot.trim() !== '') {
+      setRecoveryError('Permintaan tidak dapat diproses oleh sistem.');
       return;
     }
+
+    if (!recoveryIdentifier.trim() || !recoveryFullName.trim()) {
+      const msg =
+        recoveryAccountType === 'student'
+          ? 'NIM dan Nama Lengkap wajib diisi.'
+          : 'NIDN/NIP dan Nama Lengkap wajib diisi.';
+      setRecoveryError(msg);
+      showToast('Data belum lengkap', 'warning', msg);
+      return;
+    }
+
+    const parsedAnswer = Number(challengeAnswer.trim());
+    if (!challengeId || challengeAnswer.trim() === '' || Number.isNaN(parsedAnswer)) {
+      const msg = 'Mohon isi jawaban verifikasi keamanan (CAPTCHA) dengan angka yang benar.';
+      setRecoveryError(msg);
+      showToast('Verifikasi diperlukan', 'warning', msg);
+      return;
+    }
+
     setSubmitting(true);
-    const { error } = await sendPasswordReset(forgotEmail);
+    const { data, error } = await supabase.rpc('verify_account_for_password_reset', {
+      p_account_type: recoveryAccountType,
+      p_identifier: recoveryIdentifier.trim(),
+      p_full_name: recoveryFullName.trim(),
+      p_challenge_id: challengeId,
+      p_challenge_answer: Math.trunc(parsedAnswer),
+      p_client_key: getOrCreateResetClientKey(),
+    });
     setSubmitting(false);
+
     if (error) {
-      showToast('Gagal mengirim tautan reset', 'error', error);
+      const msg = formatSupabaseError(error, 'Gagal memverifikasi data akun.');
+      setRecoveryError(msg);
+      showToast('Verifikasi gagal', 'error', msg);
+      void loadChallenge();
       return;
     }
-    showToast('Tautan reset terkirim', 'success', 'Silakan periksa email Anda untuk mengatur ulang kata sandi.');
-    setView('login');
+
+    const result = data as {
+      success?: boolean;
+      error?: string;
+      reset_token?: string;
+      identifier?: string;
+      full_name?: string;
+      account_type?: RecoveryAccountType;
+    } | null;
+
+    if (!result?.success || !result.reset_token) {
+      const msg = result?.error || 'Data akun tidak cocok dengan catatan di database.';
+      setRecoveryError(msg);
+      showToast('Identifikasi akun gagal', 'error', msg);
+      void loadChallenge();
+      return;
+    }
+
+    setRecoveryToken(result.reset_token);
+    setVerifiedAccount({
+      fullName: result.full_name || recoveryFullName.trim(),
+      identifier: result.identifier || recoveryIdentifier.trim(),
+      accountType: result.account_type || recoveryAccountType,
+    });
+    setNewPassword('');
+    setConfirmNewPassword('');
+    setShowNewPass(false);
+    setShowConfirmNewPass(false);
+    setRecoveryError(null);
+    setRecoveryStage('new_password');
+  };
+
+  const handleCompleteRecovery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRecoveryError(null);
+
+    const validationError = getPasswordValidationError(newPassword, confirmNewPassword);
+    if (validationError) {
+      setRecoveryError(validationError);
+      showToast('Password tidak valid', 'warning', validationError);
+      return;
+    }
+
+    setSubmitting(true);
+    const { data, error } = await supabase.rpc('complete_self_password_reset', {
+      p_reset_token: recoveryToken,
+      p_new_password: newPassword,
+      p_confirm_password: confirmNewPassword,
+      p_client_key: getOrCreateResetClientKey(),
+    });
+    setSubmitting(false);
+
+    if (error) {
+      const msg = formatSupabaseError(error, 'Gagal memperbarui password.');
+      setRecoveryError(msg);
+      showToast('Gagal memperbarui password', 'error', msg);
+      return;
+    }
+
+    const result = data as {
+      success?: boolean;
+      error?: string;
+      message?: string;
+      identifier?: string;
+    } | null;
+
+    if (!result?.success) {
+      const msg = result?.error || 'Sesi pemulihan tidak valid atau telah berakhir.';
+      setRecoveryError(msg);
+      showToast('Reset password gagal', 'error', msg);
+      return;
+    }
+
+    const successMsg =
+      result.message || 'Password berhasil diperbarui. Silakan masuk menggunakan password baru.';
+    if (result.identifier) {
+      setIdentifier(result.identifier);
+    }
+    setPassword('');
+    setNewPassword('');
+    setConfirmNewPassword('');
+    setRecoveryToken('');
+    setRecoveryStage('done');
+    showToast('Password berhasil diperbarui', 'success', successMsg);
   };
 
   const handleReset = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newPassword.length < 8 || newPassword !== confirmNewPassword) {
-      showToast('Kata sandi tidak valid', 'warning', 'Minimal 8 karakter dan konfirmasi harus sama.');
+    const validationError = getPasswordValidationError(newPassword, confirmNewPassword);
+    if (validationError) {
+      showToast('Kata sandi tidak valid', 'warning', validationError);
       return;
     }
     setSubmitting(true);
@@ -195,9 +372,12 @@ export function AuthPages() {
       showToast('Gagal memperbarui kata sandi', 'error', error);
       return;
     }
-    showToast('Kata sandi berhasil diperbarui', 'success');
+    showToast('Password berhasil diperbarui', 'success', 'Silakan masuk menggunakan password baru.');
     setView('login');
   };
+
+  const recoveryStrength = useMemo(() => evaluatePasswordStrength(newPassword), [newPassword]);
+  const recoveryMatch = newPassword.length > 0 && newPassword === confirmNewPassword;
 
   const appName = systemSettings?.app_name || 'TAFlow';
 
@@ -306,10 +486,10 @@ export function AuthPages() {
                     </label>
                     <button
                       type="button"
-                      onClick={() => setView('forgot')}
-                      className="text-xs font-medium text-blue-700 dark:text-cyan-400 hover:underline"
+                      onClick={openForgotFlow}
+                      className="text-xs font-semibold text-blue-700 dark:text-cyan-400 hover:underline"
                     >
-                      Lupa kata sandi?
+                      Lupa Kata Sandi?
                     </button>
                   </div>
                   <div className="relative">
@@ -556,43 +736,338 @@ export function AuthPages() {
           )}
 
           {view === 'forgot' && (
-            <form onSubmit={handleForgot} className="space-y-5">
-              <button
-                type="button"
-                onClick={() => setView('login')}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 dark:hover:text-slate-200"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                Kembali ke Login
-              </button>
+            <div className="space-y-5">
+              {recoveryStage !== 'done' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (recoveryStage === 'new_password') {
+                      setRecoveryStage('identify');
+                      setRecoveryToken('');
+                      setRecoveryError(null);
+                      void loadChallenge();
+                    } else {
+                      setView('login');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 dark:hover:text-slate-200"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  {recoveryStage === 'new_password' ? 'Kembali ke Identifikasi Akun' : 'Kembali ke Halaman Masuk'}
+                </button>
+              )}
+
               <div>
-                <h2 className="text-2xl font-bold tracking-tight">Lupa Kata Sandi</h2>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <span className="text-[11px] font-mono uppercase tracking-wider text-blue-700 dark:text-cyan-400">
+                    Pemulihan Akun ·{' '}
+                    {recoveryStage === 'identify'
+                      ? 'Tahap 1 / 3'
+                      : recoveryStage === 'new_password'
+                        ? 'Tahap 2 / 3'
+                        : 'Tahap 3 / 3'}
+                  </span>
+                </div>
+                <h2 className="text-2xl font-bold tracking-tight">
+                  {recoveryStage === 'identify'
+                    ? 'Lupa Kata Sandi?'
+                    : recoveryStage === 'new_password'
+                      ? 'Buat Password Baru'
+                      : 'Reset Password Berhasil'}
+                </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Masukkan email akademik terdaftar untuk menerima tautan pengaturan ulang kata sandi.
+                  {recoveryStage === 'identify'
+                    ? 'Verifikasi identitas menggunakan NIM atau NIDN/NIP beserta Nama Lengkap yang terdaftar di database TAFlow.'
+                    : recoveryStage === 'new_password'
+                      ? 'Identitas akun terverifikasi. Silakan tetapkan password baru untuk akun Anda.'
+                      : 'Kata sandi akun Anda telah diperbarui dan siap digunakan.'}
                 </p>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Email Akademik
-                </label>
-                <input
-                  type="email"
-                  required
-                  value={forgotEmail}
-                  onChange={(e) => setForgotEmail(e.target.value)}
-                  placeholder="nama@kampus.ac.id"
-                  className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={submitting}
-                className="w-full py-2.5 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-sm font-medium transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
-              >
-                {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                Kirim Tautan Reset
-              </button>
-            </form>
+
+              {recoveryError && (
+                <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 p-3 flex items-start gap-2.5 text-xs text-red-700 dark:text-red-300">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{recoveryError}</span>
+                </div>
+              )}
+
+              {recoveryStage === 'identify' && (
+                <form onSubmit={handleIdentifyAccount} className="space-y-4">
+                  {/* Honeypot field invisible to human users */}
+                  <input
+                    type="text"
+                    name="website_url"
+                    tabIndex={-1}
+                    autoComplete="off"
+                    aria-hidden="true"
+                    value={honeypot}
+                    onChange={(e) => setHoneypot(e.target.value)}
+                    className="hidden"
+                  />
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Jenis Akun
+                    </label>
+                    <div className="grid grid-cols-2 gap-2 p-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecoveryAccountType('student');
+                          setRecoveryError(null);
+                        }}
+                        className={`py-2 px-3 rounded-md text-xs font-medium transition-colors ${
+                          recoveryAccountType === 'student'
+                            ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white border border-slate-200 dark:border-slate-700 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        Mahasiswa
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecoveryAccountType('lecturer');
+                          setRecoveryError(null);
+                        }}
+                        className={`py-2 px-3 rounded-md text-xs font-medium transition-colors ${
+                          recoveryAccountType === 'lecturer'
+                            ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white border border-slate-200 dark:border-slate-700 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        Dosen / Tendik
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      {recoveryAccountType === 'student' ? 'NIM' : 'NIDN atau NIP'}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={recoveryIdentifier}
+                      onChange={(e) => {
+                        setRecoveryIdentifier(e.target.value);
+                        if (recoveryError) setRecoveryError(null);
+                      }}
+                      placeholder={
+                        recoveryAccountType === 'student'
+                          ? 'Masukkan NIM terdaftar (contoh: 202310370311001)'
+                          : 'Masukkan NIDN atau NIP terdaftar'
+                      }
+                      className="w-full px-3.5 py-2.5 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Nama Lengkap
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={recoveryFullName}
+                      onChange={(e) => {
+                        setRecoveryFullName(e.target.value);
+                        if (recoveryError) setRecoveryError(null);
+                      }}
+                      placeholder="Masukkan nama lengkap sesuai data terdaftar"
+                      className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
+                    />
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                        <ShieldCheck className="w-3.5 h-3.5 text-blue-700 dark:text-cyan-400" />
+                        Verifikasi Keamanan (Anti-Bot)
+                      </span>
+                      <button
+                        type="button"
+                        disabled={loadingChallenge}
+                        onClick={() => void loadChallenge()}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 dark:text-cyan-400 hover:underline disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${loadingChallenge ? 'animate-spin' : ''}`} />
+                        Ganti Soal
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <div className="px-3 py-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100 select-none shrink-0 min-w-[112px] text-center">
+                        {loadingChallenge ? 'Memuat...' : challengeQuestion || '—'}
+                      </div>
+                      <input
+                        type="number"
+                        inputMode="numeric"
+                        required
+                        disabled={!challengeId || loadingChallenge}
+                        value={challengeAnswer}
+                        onChange={(e) => {
+                          setChallengeAnswer(e.target.value);
+                          if (recoveryError) setRecoveryError(null);
+                        }}
+                        placeholder="Hasil hitung"
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submitting || loadingChallenge || !challengeId}
+                    className="w-full py-2.5 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-sm font-medium transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
+                  >
+                    {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                    Verifikasi Identitas Akun
+                  </button>
+                </form>
+              )}
+
+              {recoveryStage === 'new_password' && (
+                <form onSubmit={handleCompleteRecovery} className="space-y-4">
+                  {verifiedAccount && (
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 p-3 flex items-start gap-2.5">
+                      <KeyRound className="w-4 h-4 text-blue-700 dark:text-cyan-400 shrink-0 mt-0.5" />
+                      <div className="min-w-0 text-xs">
+                        <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {verifiedAccount.fullName}
+                        </p>
+                        <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {verifiedAccount.accountType === 'student' ? 'NIM' : 'NIDN/NIP'}: {verifiedAccount.identifier}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Password Baru
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showNewPass ? 'text' : 'password'}
+                        required
+                        autoComplete="new-password"
+                        value={newPassword}
+                        onChange={(e) => {
+                          setNewPassword(e.target.value);
+                          if (recoveryError) setRecoveryError(null);
+                        }}
+                        placeholder="Minimal 8 karakter (huruf besar, kecil, angka)"
+                        className="w-full px-3.5 py-2.5 pr-10 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowNewPass((v) => !v)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"
+                        aria-label={showNewPass ? 'Sembunyikan password baru' : 'Tampilkan password baru'}
+                      >
+                        {showNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Konfirmasi Password Baru
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showConfirmNewPass ? 'text' : 'password'}
+                        required
+                        autoComplete="new-password"
+                        value={confirmNewPassword}
+                        onChange={(e) => {
+                          setConfirmNewPassword(e.target.value);
+                          if (recoveryError) setRecoveryError(null);
+                        }}
+                        placeholder="Ulangi password baru"
+                        className="w-full px-3.5 py-2.5 pr-10 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmNewPass((v) => !v)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"
+                        aria-label={showConfirmNewPass ? 'Sembunyikan konfirmasi password' : 'Tampilkan konfirmasi password'}
+                      >
+                        {showConfirmNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 p-3 space-y-1.5 text-[11px]">
+                    <p className="font-medium text-slate-700 dark:text-slate-300">
+                      Persyaratan Kekuatan Password:
+                    </p>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <span className={`inline-flex items-center gap-1 ${recoveryStrength.minLength ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                        <Check className={`w-3.5 h-3.5 ${recoveryStrength.minLength ? 'opacity-100' : 'opacity-30'}`} />
+                        Minimal 8 karakter
+                      </span>
+                      <span className={`inline-flex items-center gap-1 ${recoveryStrength.hasUpper ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                        <Check className={`w-3.5 h-3.5 ${recoveryStrength.hasUpper ? 'opacity-100' : 'opacity-30'}`} />
+                        Huruf besar (A-Z)
+                      </span>
+                      <span className={`inline-flex items-center gap-1 ${recoveryStrength.hasLower ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                        <Check className={`w-3.5 h-3.5 ${recoveryStrength.hasLower ? 'opacity-100' : 'opacity-30'}`} />
+                        Huruf kecil (a-z)
+                      </span>
+                      <span className={`inline-flex items-center gap-1 ${recoveryStrength.hasDigit ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                        <Check className={`w-3.5 h-3.5 ${recoveryStrength.hasDigit ? 'opacity-100' : 'opacity-30'}`} />
+                        Angka (0-9)
+                      </span>
+                    </div>
+                    {confirmNewPassword.length > 0 && (
+                      <p className={`pt-1 font-medium ${recoveryMatch ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}`}>
+                        {recoveryMatch
+                          ? 'Konfirmasi password cocok.'
+                          : 'Password Baru dan Konfirmasi Password Baru tidak sama.'}
+                      </p>
+                    )}
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full py-2.5 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-sm font-medium transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
+                  >
+                    {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                    Simpan Password Baru
+                  </button>
+                </form>
+              )}
+
+              {recoveryStage === 'done' && (
+                <div className="space-y-4">
+                  <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 p-4 flex items-start gap-3">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    <div className="text-xs text-emerald-900 dark:text-emerald-200 space-y-1">
+                      <p className="font-semibold text-sm">
+                        Password berhasil diperbarui. Silakan masuk menggunakan password baru.
+                      </p>
+                      {verifiedAccount && (
+                        <p className="font-mono text-[11px] opacity-90">
+                          Akun: {verifiedAccount.fullName} ({verifiedAccount.identifier})
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoveryStage('identify');
+                      setView('login');
+                    }}
+                    className="w-full py-2.5 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-sm font-medium transition-colors"
+                  >
+                    Masuk ke {appName}
+                  </button>
+                </div>
+              )}
+            </div>
           )}
 
           {view === 'reset' && (
@@ -600,7 +1075,7 @@ export function AuthPages() {
               <div>
                 <h2 className="text-2xl font-bold tracking-tight">Atur Ulang Kata Sandi</h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Masukkan kata sandi baru untuk akun TAFlow Anda.
+                  Masukkan kata sandi baru untuk akun {appName} Anda.
                 </p>
               </div>
               <div className="space-y-3.5">
@@ -608,27 +1083,47 @@ export function AuthPages() {
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Kata Sandi Baru
                   </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={8}
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showNewPass ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      className="w-full px-3.5 py-2.5 pr-10 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPass((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"
+                      aria-label={showNewPass ? 'Sembunyikan kata sandi baru' : 'Tampilkan kata sandi baru'}
+                    >
+                      {showNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Konfirmasi Kata Sandi Baru
                   </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={8}
-                    value={confirmNewPassword}
-                    onChange={(e) => setConfirmNewPassword(e.target.value)}
-                    className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showConfirmNewPass ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      value={confirmNewPassword}
+                      onChange={(e) => setConfirmNewPassword(e.target.value)}
+                      className="w-full px-3.5 py-2.5 pr-10 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmNewPass((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"
+                      aria-label={showConfirmNewPass ? 'Sembunyikan konfirmasi kata sandi' : 'Tampilkan konfirmasi kata sandi'}
+                    >
+                      {showConfirmNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
               </div>
               <button

@@ -16,135 +16,12 @@ import type {
   ExaminerAssignment,
   OfficialDecree,
   Profile,
-  SeminarRegistration,
   ThesisSubmission,
+  ThesisSupervisor,
 } from '../../types/database';
 
 // ==========================================
-// 1. Admin Seminar Proposal Management
-// ==========================================
-export function AdminSeminarPage() {
-  const { profile } = useAuth();
-  const { showToast } = useToast();
-
-  const [loading, setLoading] = useState(true);
-  const [rows, setRows] = useState<SeminarRegistration[]>([]);
-  const [active, setActive] = useState<SeminarRegistration | null>(null);
-  const [notes, setNotes] = useState('');
-
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    const { data } = await supabase
-      .from('seminar_registrations')
-      .select('*, student:profiles!seminar_registrations_student_id_fkey(*), thesis:thesis_submissions(*)')
-      .order('created_at', { ascending: false });
-    setRows((data || []) as SeminarRegistration[]);
-    setLoading(false);
-  }, []);
-
-  useEffect(() => {
-    loadData();
-  }, [loadData]);
-
-  const handleDecision = async (status: ExamRegistrationStatus) => {
-    if (!profile || !active) return;
-    const { error } = await supabase
-      .from('seminar_registrations')
-      .update({
-        status,
-        admin_notes: notes.trim() || null,
-        verified_by: profile.id,
-        verified_at: new Date().toISOString(),
-      })
-      .eq('id', active.id);
-    if (error) {
-      showToast('Gagal memperbarui seminar', 'error', error.message);
-      return;
-    }
-    await sendNotification({
-      userId: active.student_id,
-      title: `Status Seminar Proposal: ${status.toUpperCase()}`,
-      message: notes.trim() || `Pendaftaran seminar proposal Anda berstatus ${status}.`,
-      category: 'seminar',
-    });
-    await logActivity(`seminar_${status}`, 'seminar_registrations', active.id, {});
-    setActive(null);
-    setNotes('');
-    showToast('Status seminar diperbarui', 'success');
-    loadData();
-  };
-
-  const columns: ColumnDef<SeminarRegistration>[] = [
-    {
-      key: 'student',
-      header: 'Mahasiswa',
-      render: (r) => (
-        <div>
-          <p className="font-medium">{r.student?.full_name}</p>
-          <p className="text-[11px] font-mono text-slate-500">{r.student?.nim_nip}</p>
-        </div>
-      ),
-    },
-    {
-      key: 'thesis',
-      header: 'Judul TA',
-      render: (r) => <p className="max-w-md line-clamp-2">{r.thesis?.title}</p>,
-    },
-    {
-      key: 'status',
-      header: 'Status',
-      render: (r) => <StatusBadge status={r.status} />,
-    },
-    {
-      key: 'actions',
-      header: 'Aksi',
-      align: 'right',
-      render: (r) => (
-        <button
-          type="button"
-          onClick={() => {
-            setActive(r);
-            setNotes(r.admin_notes || '');
-          }}
-          className="px-3 py-1.5 text-xs font-medium rounded-md bg-blue-700 hover:bg-blue-800 text-white"
-        >
-          Periksa
-        </button>
-      ),
-    },
-  ];
-
-  return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-bold tracking-tight">Seminar Proposal Management</h1>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          Verifikasi berkas pendaftaran seminar proposal mahasiswa sebelum penjadwalan.
-        </p>
-      </div>
-      <DataTable data={rows} columns={columns} keyField={(r) => r.id} loading={loading} />
-      <Modal open={Boolean(active)} onClose={() => setActive(null)} title="Verifikasi Seminar Proposal">
-        <div className="space-y-4 text-xs">
-          <textarea
-            rows={3}
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-            placeholder="Catatan verifikasi..."
-            className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-          />
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => handleDecision('rejected')} className="px-3 py-2 rounded-lg border border-rose-200 text-rose-700">Tolak</button>
-            <button type="button" onClick={() => handleDecision('revision_required')} className="px-3 py-2 rounded-lg border border-amber-200 text-amber-700">Revisi</button>
-            <button type="button" onClick={() => handleDecision('approved')} className="px-4 py-2 font-medium rounded-lg bg-emerald-600 text-white">Approve</button>
-          </div>
-        </div>
-      </Modal>
-    </div>
-  );
-}
-
-// ==========================================
-// 2. Admin Defense Registration Management
+// 1. Admin Ujian Tugas Akhir Registration Management
 // ==========================================
 export function AdminDefensePage() {
   const { profile } = useAuth();
@@ -181,13 +58,13 @@ export function AdminDefensePage() {
       })
       .eq('id', active.id);
     if (error) {
-      showToast('Gagal memperbarui sidang', 'error', error.message);
+      showToast('Gagal memperbarui pendaftaran ujian TA', 'error', error.message);
       return;
     }
     await sendNotification({
       userId: active.student_id,
-      title: `Status Pendaftaran Sidang: ${status.toUpperCase()}`,
-      message: notes.trim() || `Pendaftaran sidang akhir Anda berstatus ${status}.`,
+      title: `Status Pendaftaran Ujian TA: ${status.toUpperCase()}`,
+      message: notes.trim() || `Pendaftaran Ujian Tugas Akhir Anda berstatus ${status}.`,
       category: 'defense',
     });
     await logActivity(`defense_${status}`, 'defense_registrations', active.id, {});
@@ -203,7 +80,7 @@ export function AdminDefensePage() {
 
     setActive(null);
     setNotes('');
-    showToast('Status pendaftaran sidang diperbarui', 'success');
+    showToast('Status pendaftaran ujian TA diperbarui', 'success');
     loadData();
   };
 
@@ -259,13 +136,13 @@ export function AdminDefensePage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-bold tracking-tight">Defense Registration Management</h1>
+        <h1 className="text-xl font-bold tracking-tight">Manajemen Pendaftaran Ujian Tugas Akhir</h1>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          Periksa persyaratan, persetujuan pembimbing, dan validasi pendaftaran sidang tugas akhir.
+          Periksa persyaratan kelulusan Bab I–V, persetujuan pembimbing, dan validasi pendaftaran Ujian Tugas Akhir.
         </p>
       </div>
       <DataTable data={rows} columns={columns} keyField={(r) => r.id} loading={loading} />
-      <Modal open={Boolean(active)} onClose={() => setActive(null)} title="Verifikasi Pendaftaran Sidang">
+      <Modal open={Boolean(active)} onClose={() => setActive(null)} title="Verifikasi Pendaftaran Ujian TA">
         <div className="space-y-4 text-xs">
           <textarea
             rows={3}
@@ -296,13 +173,13 @@ export function ExamSchedulingPage() {
   const [schedules, setSchedules] = useState<ExamSchedule[]>([]);
   const [theses, setTheses] = useState<ThesisSubmission[]>([]);
   const [lecturers, setLecturers] = useState<Profile[]>([]);
+  const [supervisorPairs, setSupervisorPairs] = useState<ThesisSupervisor[]>([]);
   const [defenseRegs, setDefenseRegs] = useState<DefenseRegistration[]>([]);
   const [decrees, setDecrees] = useState<OfficialDecree[]>([]);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<ExamSchedule | null>(null);
   const [thesisId, setThesisId] = useState('');
-  const [examType, setExamType] = useState<'seminar' | 'defense'>('seminar');
   const [examDate, setExamDate] = useState('');
   const [startTime, setStartTime] = useState('09:00');
   const [endTime, setEndTime] = useState('10:30');
@@ -316,13 +193,14 @@ export function ExamSchedulingPage() {
 
   const loadData = useCallback(async () => {
     setLoading(true);
-    const [{ data: schedData }, { data: thData }, { data: lecData }, { data: defData }, { data: decData }] =
+    const [{ data: schedData }, { data: thData }, { data: lecData }, { data: supData }, { data: defData }, { data: decData }] =
       await Promise.all([
         supabase
           .from('exam_schedules')
           .select(
             '*, student:profiles!exam_schedules_student_id_fkey(*), thesis:thesis_submissions(*), examiners:examiner_assignments(*, lecturer:profiles!examiner_assignments_lecturer_id_fkey(*))'
           )
+          .eq('exam_type', 'defense')
           .order('exam_date', { ascending: true }),
         supabase
           .from('thesis_submissions')
@@ -331,9 +209,13 @@ export function ExamSchedulingPage() {
         supabase
           .from('profiles')
           .select('*')
-          .in('role_code', ['supervisor', 'examiner'])
+          .eq('role_code', 'examiner')
           .eq('is_active', true)
           .order('full_name'),
+        supabase
+          .from('thesis_supervisors')
+          .select('thesis_id, lecturer_id')
+          .eq('status', 'active'),
         supabase
           .from('defense_registrations')
           .select('*')
@@ -347,6 +229,7 @@ export function ExamSchedulingPage() {
     setSchedules((schedData || []) as ExamSchedule[]);
     setTheses((thData || []) as ThesisSubmission[]);
     setLecturers((lecData || []) as Profile[]);
+    setSupervisorPairs((supData || []) as ThesisSupervisor[]);
     setDefenseRegs((defData || []) as DefenseRegistration[]);
     setDecrees((decData || []) as OfficialDecree[]);
     setLoading(false);
@@ -355,6 +238,11 @@ export function ExamSchedulingPage() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  const supervisorIdsForThesis = new Set(
+    supervisorPairs.filter((s) => s.thesis_id === thesisId).map((s) => s.lecturer_id)
+  );
+  const eligibleExaminers = lecturers.filter((l) => !supervisorIdsForThesis.has(l.id));
 
   const checkConflicts = useCallback(async () => {
     const selectedThesis = theses.find((t) => t.id === thesisId);
@@ -393,7 +281,7 @@ export function ExamSchedulingPage() {
     const payload = {
       thesis_id: selectedThesis.id,
       student_id: selectedThesis.student_id,
-      exam_type: examType,
+      exam_type: 'defense' as const,
       exam_date: examDate,
       start_time: startTime,
       end_time: endTime,
@@ -425,7 +313,7 @@ export function ExamSchedulingPage() {
 
     await sendNotification({
       userId: selectedThesis.student_id,
-      title: editing ? 'Perubahan Jadwal Ujian' : `Jadwal ${examType === 'seminar' ? 'Seminar' : 'Sidang'} Dibuat`,
+      title: editing ? 'Perubahan Jadwal Ujian TA' : 'Jadwal Ujian Tugas Akhir Ditetapkan',
       message: `${formatDate(examDate)} pukul ${startTime}–${endTime} di ${roomName}.`,
       category: 'schedule',
       entityType: 'exam_schedules',
@@ -434,7 +322,7 @@ export function ExamSchedulingPage() {
     for (const lid of [chairId, examiner1Id, examiner2Id].filter(Boolean)) {
       await sendNotification({
         userId: lid,
-        title: `Penugasan Penguji ${examType === 'seminar' ? 'Seminar' : 'Sidang'}`,
+        title: 'Penugasan Penguji Ujian Tugas Akhir',
         message: `Mahasiswa: ${selectedThesis.student?.full_name} · ${formatDate(examDate)} (${startTime}–${endTime}) di ${roomName}.`,
         category: 'schedule',
       });
@@ -451,7 +339,7 @@ export function ExamSchedulingPage() {
     setModalOpen(false);
     setEditing(null);
 
-    if (examType === 'defense' && examinerRows.length > 0 && isDefApproved) {
+    if (examinerRows.length > 0 && isDefApproved) {
       if (!hadPreviousDefenseDecree) {
         const { error: decErr } = await issueOfficialDecree({
           thesisId: selectedThesis.id,
@@ -464,7 +352,7 @@ export function ExamSchedulingPage() {
         if (decErr) {
           showToast('Jadwal disimpan, namun penerbitan SK Penguji gagal', 'warning', decErr);
         } else {
-          showToast('Jadwal sidang disimpan & SK Penguji (v1) otomatis diterbitkan', 'success');
+          showToast('Jadwal Ujian TA disimpan & SK Penguji (v1) otomatis diterbitkan', 'success');
         }
         await loadData();
         return;
@@ -488,7 +376,7 @@ export function ExamSchedulingPage() {
     }
 
     setSaving(false);
-    showToast('Jadwal ujian disimpan & notifikasi terkirim', 'success');
+    showToast('Jadwal Ujian TA disimpan & notifikasi terkirim', 'success');
     loadData();
   };
 
@@ -510,9 +398,7 @@ export function ExamSchedulingPage() {
       render: (r) => (
         <div>
           <p className="font-medium">{r.student?.full_name}</p>
-          <p className="text-[11px] text-slate-500 capitalize">
-            {r.exam_type === 'seminar' ? 'Seminar Proposal' : 'Sidang Akhir'}
-          </p>
+          <p className="text-[11px] text-slate-500">Ujian Tugas Akhir</p>
         </div>
       ),
     },
@@ -571,7 +457,6 @@ export function ExamSchedulingPage() {
               onClick={() => {
                 setEditing(r);
                 setThesisId(r.thesis_id);
-                setExamType(r.exam_type);
                 setExamDate(r.exam_date);
                 setStartTime(r.start_time.slice(0, 5));
                 setEndTime(r.end_time.slice(0, 5));
@@ -605,9 +490,9 @@ export function ExamSchedulingPage() {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold tracking-tight">Exam Scheduling & Conflict Detection</h1>
+          <h1 className="text-xl font-bold tracking-tight">Penjadwalan Ujian Tugas Akhir</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Atur jadwal seminar dan sidang dengan deteksi otomatis bentrok ruangan, dosen penguji, dan mahasiswa.
+            Atur jadwal Ujian Tugas Akhir dan Dewan Penguji dengan deteksi otomatis bentrok ruangan, penguji, dan mahasiswa.
           </p>
         </div>
         <button
@@ -615,13 +500,16 @@ export function ExamSchedulingPage() {
           onClick={() => {
             setEditing(null);
             setThesisId(theses[0]?.id || '');
-            setRoomName('Ruang Sidang 1');
+            setRoomName('Ruang Ujian TA 1');
+            setChairId('');
+            setExaminer1Id('');
+            setExaminer2Id('');
             setModalOpen(true);
           }}
           className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white"
         >
           <CalendarPlus className="w-3.5 h-3.5" />
-          Buat Jadwal Ujian
+          Buat Jadwal Ujian TA
         </button>
       </div>
 
@@ -640,7 +528,7 @@ export function ExamSchedulingPage() {
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editing ? 'Ubah Jadwal Ujian' : 'Buat Jadwal Seminar / Sidang'}
+        title={editing ? 'Ubah Jadwal Ujian TA' : 'Buat Jadwal Ujian Tugas Akhir'}
         maxWidth="lg"
       >
         <form onSubmit={handleSave} className="space-y-4 text-xs">
@@ -653,6 +541,12 @@ export function ExamSchedulingPage() {
               {conflicts.map((c, idx) => (
                 <p key={idx}>• {c.conflict_detail}</p>
               ))}
+            </div>
+          )}
+
+          {eligibleExaminers.length === 0 && (
+            <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/20 text-amber-800 dark:text-amber-300">
+              Belum ada akun dosen aktif dengan peran <strong>Dosen Penguji</strong> untuk mahasiswa terpilih. Tetapkan peran penguji di menu Manajemen Dosen.
             </div>
           )}
 
@@ -674,15 +568,10 @@ export function ExamSchedulingPage() {
               </select>
             </div>
             <div>
-              <label className="block font-medium mb-1">Jenis Ujian *</label>
-              <select
-                value={examType}
-                onChange={(e) => setExamType(e.target.value as 'seminar' | 'defense')}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              >
-                <option value="seminar">Seminar Proposal</option>
-                <option value="defense">Sidang Tugas Akhir</option>
-              </select>
+              <label className="block font-medium mb-1">Jenis Ujian</label>
+              <div className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 font-medium text-slate-700 dark:text-slate-200">
+                Ujian Tugas Akhir
+              </div>
             </div>
             <div>
               <label className="block font-medium mb-1">Ruangan / Lokasi *</label>
@@ -727,27 +616,27 @@ export function ExamSchedulingPage() {
               </div>
             </div>
             <div>
-              <label className="block font-medium mb-1">Ketua Penguji</label>
+              <label className="block font-medium mb-1">Ketua Penguji (Role Penguji)</label>
               <select
                 value={chairId}
                 onChange={(e) => setChairId(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               >
                 <option value="">-- Pilih Ketua --</option>
-                {lecturers.map((l) => (
+                {eligibleExaminers.map((l) => (
                   <option key={l.id} value={l.id}>{l.full_name}</option>
                 ))}
               </select>
             </div>
             <div>
-              <label className="block font-medium mb-1">Penguji 1</label>
+              <label className="block font-medium mb-1">Penguji 1 (Role Penguji)</label>
               <select
                 value={examiner1Id}
                 onChange={(e) => setExaminer1Id(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               >
                 <option value="">-- Pilih Penguji 1 --</option>
-                {lecturers.filter((l) => l.id !== chairId).map((l) => (
+                {eligibleExaminers.filter((l) => l.id !== chairId).map((l) => (
                   <option key={l.id} value={l.id}>{l.full_name}</option>
                 ))}
               </select>
@@ -760,7 +649,7 @@ export function ExamSchedulingPage() {
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               >
                 <option value="">-- Pilih Penguji 2 --</option>
-                {lecturers.filter((l) => l.id !== chairId && l.id !== examiner1Id).map((l) => (
+                {eligibleExaminers.filter((l) => l.id !== chairId && l.id !== examiner1Id).map((l) => (
                   <option key={l.id} value={l.id}>{l.full_name}</option>
                 ))}
               </select>
@@ -851,7 +740,7 @@ export function ExaminerManagementPage() {
       header: 'Jadwal',
       render: (r) => (
         <span className="font-mono">
-          {formatDate(r.schedule?.exam_date)} ({r.schedule?.exam_type === 'defense' ? 'Sidang' : 'Seminar'})
+          {formatDate(r.schedule?.exam_date)} (Ujian TA)
         </span>
       ),
     },
@@ -865,7 +754,7 @@ export function ExaminerManagementPage() {
       header: 'SK Penguji',
       render: (r) => {
         if (r.schedule?.exam_type !== 'defense') {
-          return <span className="text-[11px] text-slate-400">Seminar</span>;
+          return <span className="text-[11px] text-slate-400">Non-Ujian TA</span>;
         }
         const latest = decrees.find((d) => d.thesis_id === r.thesis_id && d.is_latest);
         if (!latest) {

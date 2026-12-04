@@ -16,13 +16,13 @@ import { UserAvatar } from '../../components/ui/UserAvatar';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { getSignedAvatarUrls, logActivity, sendNotification, supabase } from '../../lib/supabase';
-import { formatDate } from '../../lib/utils';
+import { CHAPTER_TITLES, formatDate, formatDateTime, isChapterConfirmed } from '../../lib/utils';
 import type {
   DefenseRegistration,
   GuidanceStatus,
-  SeminarRegistration,
   SupervisionSession,
   ThesisDocument,
+  ThesisProgress,
   ThesisSubmission,
   ThesisSupervisor,
 } from '../../types/database';
@@ -35,7 +35,7 @@ export function SuperviseesPage() {
   const [supervisees, setSupervisees] = useState<ThesisSupervisor[]>([]);
   const [proposedTheses, setProposedTheses] = useState<ThesisSubmission[]>([]);
   const [sessions, setSessions] = useState<SupervisionSession[]>([]);
-  const [seminarRegs, setSeminarRegs] = useState<Record<string, SeminarRegistration>>({});
+  const [progressByThesis, setProgressByThesis] = useState<Record<string, ThesisProgress[]>>({});
   const [defenseRegs, setDefenseRegs] = useState<Record<string, DefenseRegistration>>({});
   const [avatarUrls, setAvatarUrls] = useState<Record<string, string>>({});
 
@@ -82,17 +82,17 @@ export function SuperviseesPage() {
       const thesisIds = Array.from(new Set(supList.map((s) => s.thesis_id)));
 
       if (thesisIds.length > 0) {
-        const [{ data: sessData }, { data: semData }, { data: defData }] = await Promise.all([
+        const [{ data: sessData }, { data: progData }, { data: defData }] = await Promise.all([
           supabase
             .from('supervision_sessions')
             .select('*, lecturer:profiles!supervision_sessions_lecturer_id_fkey(*), attachment:thesis_documents(*)')
             .or(`lecturer_id.eq.${profile.id},thesis_id.in.(${thesisIds.join(',')})`)
             .order('created_at', { ascending: false }),
           supabase
-            .from('seminar_registrations')
+            .from('thesis_progress')
             .select('*')
             .in('thesis_id', thesisIds)
-            .order('created_at', { ascending: false }),
+            .order('chapter_number'),
           supabase
             .from('defense_registrations')
             .select('*')
@@ -102,11 +102,12 @@ export function SuperviseesPage() {
 
         setSessions((sessData || []) as SupervisionSession[]);
 
-        const semMap: Record<string, SeminarRegistration> = {};
-        for (const r of (semData || []) as SeminarRegistration[]) {
-          if (!semMap[r.thesis_id]) semMap[r.thesis_id] = r;
+        const progMap: Record<string, ThesisProgress[]> = {};
+        for (const ch of (progData || []) as ThesisProgress[]) {
+          if (!progMap[ch.thesis_id]) progMap[ch.thesis_id] = [];
+          progMap[ch.thesis_id].push(ch);
         }
-        setSeminarRegs(semMap);
+        setProgressByThesis(progMap);
 
         const defMap: Record<string, DefenseRegistration> = {};
         for (const r of (defData || []) as DefenseRegistration[]) {
@@ -120,7 +121,7 @@ export function SuperviseesPage() {
           .eq('lecturer_id', profile.id)
           .order('created_at', { ascending: false });
         setSessions((sessData || []) as SupervisionSession[]);
-        setSeminarRegs({});
+        setProgressByThesis({});
         setDefenseRegs({});
       }
 
@@ -159,8 +160,8 @@ export function SuperviseesPage() {
       .channel(`lecturer_supervisees_${profile.id}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_supervisors' }, () => loadData(false))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_submissions' }, () => loadData(false))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_progress' }, () => loadData(false))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'supervision_sessions' }, () => loadData(false))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'seminar_registrations' }, () => loadData(false))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'defense_registrations' }, () => loadData(false))
       .subscribe();
 
@@ -204,122 +205,68 @@ export function SuperviseesPage() {
     loadData(false);
   };
 
-  // One-click locked approval for Seminar & Sidang Akhir
-  const approveExamReadiness = async (sup: ThesisSupervisor, type: 'seminar' | 'defense') => {
-    const key = `${sup.id}:${type}`;
+  // One-click locked approval for Ujian Tugas Akhir
+  const approveDefenseReadiness = async (sup: ThesisSupervisor) => {
+    const key = `${sup.id}:defense`;
     if (approvingKey) return;
 
-    if (type === 'seminar') {
-      const existing = seminarRegs[sup.thesis_id];
-      if (existing?.supervisor_approved) {
-        return; // Already approved; permanently locked
-      }
+    const existing = defenseRegs[sup.thesis_id];
+    const field = sup.supervisor_role === 'primary' ? 'supervisor_1_approved' : 'supervisor_2_approved';
+    const alreadyApproved =
+      sup.supervisor_role === 'primary'
+        ? Boolean(existing?.supervisor_1_approved)
+        : Boolean(existing?.supervisor_2_approved);
 
-      setApprovingKey(key);
-      let errMsg: string | null = null;
-
-      if (existing) {
-        const { data: updated, error } = await supabase
-          .from('seminar_registrations')
-          .update({ supervisor_approved: true })
-          .eq('id', existing.id)
-          .select('*')
-          .single();
-        if (error) errMsg = error.message;
-        else if (updated) {
-          setSeminarRegs((prev) => ({ ...prev, [sup.thesis_id]: updated as SeminarRegistration }));
-        }
-      } else {
-        const { data: inserted, error } = await supabase
-          .from('seminar_registrations')
-          .insert({
-            thesis_id: sup.thesis_id,
-            student_id: sup.student_id,
-            supervisor_approved: true,
-            status: 'draft',
-          })
-          .select('*')
-          .single();
-        if (error) errMsg = error.message;
-        else if (inserted) {
-          setSeminarRegs((prev) => ({ ...prev, [sup.thesis_id]: inserted as SeminarRegistration }));
-        }
-      }
-
-      setApprovingKey(null);
-      if (errMsg) {
-        showToast('Gagal menyetujui seminar', 'error', errMsg);
-        return;
-      }
-
-      await sendNotification({
-        userId: sup.student_id,
-        title: 'Persetujuan Seminar Proposal',
-        message: `${profile?.full_name} menyetujui kesiapan seminar proposal Anda.`,
-        category: 'seminar',
-        entityType: 'seminar_registrations',
-      });
-      await logActivity('approve_seminar_readiness', 'seminar_registrations', sup.thesis_id, {});
-      showToast('Persetujuan seminar berhasil diberikan', 'success');
-    } else {
-      const existing = defenseRegs[sup.thesis_id];
-      const field = sup.supervisor_role === 'primary' ? 'supervisor_1_approved' : 'supervisor_2_approved';
-      const alreadyApproved =
-        sup.supervisor_role === 'primary'
-          ? Boolean(existing?.supervisor_1_approved)
-          : Boolean(existing?.supervisor_2_approved);
-
-      if (alreadyApproved) {
-        return; // Already approved; permanently locked
-      }
-
-      setApprovingKey(key);
-      let errMsg: string | null = null;
-
-      if (existing) {
-        const { data: updated, error } = await supabase
-          .from('defense_registrations')
-          .update({ [field]: true })
-          .eq('id', existing.id)
-          .select('*')
-          .single();
-        if (error) errMsg = error.message;
-        else if (updated) {
-          setDefenseRegs((prev) => ({ ...prev, [sup.thesis_id]: updated as DefenseRegistration }));
-        }
-      } else {
-        const { data: inserted, error } = await supabase
-          .from('defense_registrations')
-          .insert({
-            thesis_id: sup.thesis_id,
-            student_id: sup.student_id,
-            [field]: true,
-            status: 'draft',
-          })
-          .select('*')
-          .single();
-        if (error) errMsg = error.message;
-        else if (inserted) {
-          setDefenseRegs((prev) => ({ ...prev, [sup.thesis_id]: inserted as DefenseRegistration }));
-        }
-      }
-
-      setApprovingKey(null);
-      if (errMsg) {
-        showToast('Gagal menyetujui sidang', 'error', errMsg);
-        return;
-      }
-
-      await sendNotification({
-        userId: sup.student_id,
-        title: 'Persetujuan Sidang Akhir',
-        message: `${profile?.full_name} menyetujui kesiapan sidang akhir Anda.`,
-        category: 'defense',
-        entityType: 'defense_registrations',
-      });
-      await logActivity('approve_defense_readiness', 'defense_registrations', sup.thesis_id, { field });
-      showToast('Persetujuan sidang akhir berhasil diberikan', 'success');
+    if (alreadyApproved) {
+      return;
     }
+
+    setApprovingKey(key);
+    let errMsg: string | null = null;
+
+    if (existing) {
+      const { data: updated, error } = await supabase
+        .from('defense_registrations')
+        .update({ [field]: true })
+        .eq('id', existing.id)
+        .select('*')
+        .single();
+      if (error) errMsg = error.message;
+      else if (updated) {
+        setDefenseRegs((prev) => ({ ...prev, [sup.thesis_id]: updated as DefenseRegistration }));
+      }
+    } else {
+      const { data: inserted, error } = await supabase
+        .from('defense_registrations')
+        .insert({
+          thesis_id: sup.thesis_id,
+          student_id: sup.student_id,
+          [field]: true,
+          status: 'draft',
+        })
+        .select('*')
+        .single();
+      if (error) errMsg = error.message;
+      else if (inserted) {
+        setDefenseRegs((prev) => ({ ...prev, [sup.thesis_id]: inserted as DefenseRegistration }));
+      }
+    }
+
+    setApprovingKey(null);
+    if (errMsg) {
+      showToast('Gagal menyetujui ujian TA', 'error', errMsg);
+      return;
+    }
+
+    await sendNotification({
+      userId: sup.student_id,
+      title: 'Persetujuan Ujian Tugas Akhir',
+      message: `${profile?.full_name} menyetujui kesiapan Ujian Tugas Akhir Anda.`,
+      category: 'defense',
+      entityType: 'defense_registrations',
+    });
+    await logActivity('approve_defense_readiness', 'defense_registrations', sup.thesis_id, { field });
+    showToast('Persetujuan Ujian TA berhasil diberikan', 'success');
   };
 
   const handleSessionDecision = async (status: GuidanceStatus) => {
@@ -416,6 +363,36 @@ export function SuperviseesPage() {
       ),
     },
     {
+      key: 'chapter_progress',
+      header: 'Progres Bab 1–5',
+      render: (r) => {
+        const chaps = progressByThesis[r.thesis_id] || [];
+        const confirmed = chaps.filter((c) => isChapterConfirmed(c.status)).length;
+        const activeChap =
+          chaps.find((c) => !isChapterConfirmed(c.status) && c.status !== 'locked' && c.status !== 'not_started') ||
+          chaps[chaps.length - 1];
+
+        return (
+          <div className="space-y-1 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-mono font-semibold tabular-nums text-blue-700 dark:text-cyan-400">
+                {confirmed}/5 Bab
+              </span>
+              {activeChap && <StatusBadge status={activeChap.status} />}
+            </div>
+            {activeChap ? (
+              <p className="text-[11px] text-slate-500 truncate max-w-[200px]">
+                {CHAPTER_TITLES[activeChap.chapter_number] || activeChap.chapter_title}
+                {activeChap.submitted_at ? ` · ${formatDateTime(activeChap.submitted_at)}` : ''}
+              </p>
+            ) : (
+              <p className="text-[11px] text-slate-400">Belum diinisialisasi</p>
+            )}
+          </div>
+        );
+      },
+    },
+    {
       key: 'guidance',
       header: 'Sesi Bimbingan',
       render: (r) => {
@@ -443,75 +420,40 @@ export function SuperviseesPage() {
       },
     },
     {
-      key: 'stage',
-      header: 'Tahap',
-      render: (r) => <StatusBadge status={r.thesis?.current_stage || 'title_submission'} />,
-    },
-    {
       key: 'actions',
-      header: 'Persetujuan',
+      header: 'Persetujuan Ujian TA',
       align: 'right',
       render: (r) => {
-        const semReg = seminarRegs[r.thesis_id];
         const defReg = defenseRegs[r.thesis_id];
-
-        const isSemApproved = Boolean(semReg?.supervisor_approved);
         const isDefApproved =
           r.supervisor_role === 'primary'
             ? Boolean(defReg?.supervisor_1_approved)
             : Boolean(defReg?.supervisor_2_approved);
-
-        const semBusy = approvingKey === `${r.id}:seminar`;
         const defBusy = approvingKey === `${r.id}:defense`;
 
         return (
-          <div className="inline-flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={isSemApproved || Boolean(approvingKey)}
-              onClick={() => approveExamReadiness(r, 'seminar')}
-              title={
-                isSemApproved
-                  ? 'Seminar proposal sudah disetujui (klik hanya 1 kali)'
-                  : 'Setujui kesiapan seminar proposal'
-              }
-              className={
-                isSemApproved
-                  ? 'inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 cursor-not-allowed opacity-90'
-                  : 'inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50'
-              }
-            >
-              {semBusy ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : isSemApproved ? (
-                <CheckCircle2 className="w-3 h-3" />
-              ) : null}
-              {isSemApproved ? 'Seminar Disetujui' : 'ACC Seminar'}
-            </button>
-
-            <button
-              type="button"
-              disabled={isDefApproved || Boolean(approvingKey)}
-              onClick={() => approveExamReadiness(r, 'defense')}
-              title={
-                isDefApproved
-                  ? 'Sidang akhir sudah disetujui (klik hanya 1 kali)'
-                  : 'Setujui kesiapan sidang akhir'
-              }
-              className={
-                isDefApproved
-                  ? 'inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 cursor-not-allowed opacity-90'
-                  : 'inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-50'
-              }
-            >
-              {defBusy ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : isDefApproved ? (
-                <CheckCircle2 className="w-3 h-3" />
-              ) : null}
-              {isDefApproved ? 'Sidang Disetujui' : 'ACC Sidang'}
-            </button>
-          </div>
+          <button
+            type="button"
+            disabled={isDefApproved || Boolean(approvingKey)}
+            onClick={() => approveDefenseReadiness(r)}
+            title={
+              isDefApproved
+                ? 'Ujian TA sudah disetujui'
+                : 'Setujui kesiapan Ujian Tugas Akhir'
+            }
+            className={
+              isDefApproved
+                ? 'inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 cursor-not-allowed opacity-90'
+                : 'inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-50'
+            }
+          >
+            {defBusy ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : isDefApproved ? (
+              <CheckCircle2 className="w-3 h-3" />
+            ) : null}
+            {isDefApproved ? 'Ujian TA Disetujui' : 'ACC Ujian TA'}
+          </button>
         );
       },
     },
@@ -566,9 +508,9 @@ export function SuperviseesPage() {
   return (
     <div className="space-y-8">
       <div>
-        <h1 className="text-xl font-bold tracking-tight">Mahasiswa Bimbingan & Review Judul</h1>
+        <h1 className="text-xl font-bold tracking-tight">Progres Mahasiswa Bimbingan & Judul</h1>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          Kelola mahasiswa bimbingan aktif, tanggapi sesi bimbingan yang diajukan, dan berikan persetujuan seminar atau sidang.
+          Pantau progres bab per mahasiswa (BAB I–V), tanggapi sesi bimbingan, tinjau judul, dan berikan ACC kesiapan Ujian Tugas Akhir.
         </p>
       </div>
 

@@ -14,7 +14,6 @@ export type ThesisStage =
   | 'title_submission'
   | 'supervisor_assignment'
   | 'consultation'
-  | 'proposal_seminar'
   | 'defense_registration'
   | 'final_defense'
   | 'final_assessment'
@@ -34,6 +33,7 @@ export type DocumentCategory =
   | 'payment_receipt'
   | 'seminar_document'
   | 'defense_document'
+  | 'thesis_revision'
   | 'plagiarism_report'
   | 'graduation_document'
   | 'supporting_document';
@@ -53,10 +53,15 @@ export type GuidanceStatus =
   | 'rescheduled';
 
 export type ChapterStatus =
+  | 'locked'
+  | 'active'
+  | 'waiting_review'
+  | 'needs_revision'
+  | 'waiting_confirmation'
+  | 'confirmed'
   | 'not_started'
   | 'in_progress'
   | 'submitted'
-  | 'needs_revision'
   | 'approved';
 
 export type ExamRegistrationStatus =
@@ -247,7 +252,14 @@ export interface DocumentReview {
   id: string;
   document_id: string;
   reviewer_id: string;
-  decision: 'approved' | 'rejected' | 'revision_required' | 'comment';
+  decision:
+    | 'waiting_review'
+    | 'waiting_confirmation'
+    | 'confirmed'
+    | 'approved'
+    | 'rejected'
+    | 'revision_required'
+    | 'comment';
   comments: string;
   created_at: string;
   reviewer?: Profile;
@@ -262,6 +274,7 @@ export interface ThesisProgress {
   progress_percent: number;
   status: ChapterStatus;
   latest_document_id: string | null;
+  reviewer_id?: string | null;
   submitted_at: string | null;
   reviewed_at: string | null;
   approved_by: string | null;
@@ -270,6 +283,28 @@ export interface ThesisProgress {
   feedback: string | null;
   updated_at: string;
   latest_document?: ThesisDocument | null;
+  reviewer?: Profile | null;
+  approver?: Profile | null;
+}
+
+export type ThesisRevisionStatus = 'pending' | 'submitted' | 'needs_revision' | 'approved';
+
+export interface ThesisRevision {
+  id: string;
+  thesis_id: string;
+  student_id: string;
+  schedule_id: string | null;
+  document_id: string | null;
+  student_notes: string | null;
+  examiner_notes: string | null;
+  reviewed_by: string | null;
+  status: ThesisRevisionStatus;
+  submitted_at: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  document?: ThesisDocument | null;
+  reviewer?: Profile | null;
 }
 
 export interface SupervisionSession {

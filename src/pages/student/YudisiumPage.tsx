@@ -23,6 +23,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { logActivity, supabase, uploadPrivateDocument } from '../../lib/supabase';
 import { formatDate, getLetterGrade } from '../../lib/utils';
+import { PlagiarismPage } from './PlagiarismPage';
 import type {
   DefenseRegistration,
   ExamSchedule,
@@ -30,28 +31,36 @@ import type {
   GraduationRecord,
   PlagiarismCheck,
   ThesisDocument,
+  ThesisRevision,
   ThesisSubmission,
 } from '../../types/database';
 
 interface YudisiumPageProps {
   onNavigate?: (pageId: string) => void;
+  initialTab?: 'yudisium' | 'plagiarism';
 }
 
-export function YudisiumPage({ onNavigate }: YudisiumPageProps) {
+export function YudisiumPage({ onNavigate, initialTab = 'yudisium' }: YudisiumPageProps) {
   const { profile, activePeriod, systemSettings } = useAuth();
   const { showToast } = useToast();
 
+  const [activeTab, setActiveTab] = useState<'yudisium' | 'plagiarism'>(initialTab);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [thesis, setThesis] = useState<ThesisSubmission | null>(null);
   const [defenseSchedule, setDefenseSchedule] = useState<ExamSchedule | null>(null);
   const [defenseRegistration, setDefenseRegistration] = useState<DefenseRegistration | null>(null);
   const [scores, setScores] = useState<ExamScore[]>([]);
+  const [thesisRevision, setThesisRevision] = useState<ThesisRevision | null>(null);
   const [plagiarism, setPlagiarism] = useState<PlagiarismCheck | null>(null);
   const [fullThesisDoc, setFullThesisDoc] = useState<ThesisDocument | null>(null);
   const [savedYudisiumDoc, setSavedYudisiumDoc] = useState<ThesisDocument | null>(null);
   const [record, setRecord] = useState<GraduationRecord | null>(null);
   const [yudisiumDoc, setYudisiumDoc] = useState<File | null>(null);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
 
   const loadData = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -73,6 +82,7 @@ export function YudisiumPage({ onNavigate }: YudisiumPageProps) {
           { data: sData },
           { data: defRegData },
           { data: scData },
+          { data: revData },
           { data: plData },
           { data: docData },
           { data: gradDocData },
@@ -94,6 +104,11 @@ export function YudisiumPage({ onNavigate }: YudisiumPageProps) {
             .limit(1)
             .maybeSingle(),
           supabase.from('exam_scores').select('*').eq('thesis_id', currentThesis.id),
+          supabase
+            .from('thesis_revisions')
+            .select('*')
+            .eq('thesis_id', currentThesis.id)
+            .maybeSingle(),
           supabase
             .from('plagiarism_checks')
             .select('*')
@@ -130,6 +145,7 @@ export function YudisiumPage({ onNavigate }: YudisiumPageProps) {
         setDefenseSchedule((sData as ExamSchedule) || null);
         setDefenseRegistration((defRegData as DefenseRegistration) || null);
         setScores((scData || []) as ExamScore[]);
+        setThesisRevision((revData as ThesisRevision) || null);
         setPlagiarism((plData as PlagiarismCheck) || null);
         setFullThesisDoc((docData as ThesisDocument) || null);
         setSavedYudisiumDoc((gradDocData as ThesisDocument) || null);
@@ -138,6 +154,7 @@ export function YudisiumPage({ onNavigate }: YudisiumPageProps) {
         setDefenseSchedule(null);
         setDefenseRegistration(null);
         setScores([]);
+        setThesisRevision(null);
         setPlagiarism(null);
         setFullThesisDoc(null);
         setSavedYudisiumDoc(null);
@@ -160,6 +177,11 @@ export function YudisiumPage({ onNavigate }: YudisiumPageProps) {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'graduation_records', filter: `student_id=eq.${profile.id}` },
+        () => loadData({ silent: true })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'thesis_revisions', filter: `student_id=eq.${profile.id}` },
         () => loadData({ silent: true })
       )
       .on(
@@ -199,21 +221,23 @@ export function YudisiumPage({ onNavigate }: YudisiumPageProps) {
   const checklist = [
     {
       key: 'defense_done',
-      label: 'Sidang akhir telah selesai dilaksanakan',
+      label: 'Ujian Tugas Akhir telah selesai dilaksanakan',
       met: defenseDone,
-      targetPage: 'defense',
+      targetPage: 'exam-schedule',
     },
     {
       key: 'score_ready',
-      label: 'Nilai akhir sidang telah tersedia',
+      label: 'Nilai akhir ujian dari penguji telah tersedia',
       met: scores.length > 0,
-      targetPage: 'defense',
+      targetPage: 'exam-scores',
     },
     {
       key: 'revisions_approved',
-      label: 'Revisi dokumen akhir telah disetujui',
-      met: fullThesisDoc?.status === 'approved' || scores.some((s) => s.is_finalized),
-      targetPage: 'documents',
+      label: 'Revisi tugas akhir pasca-ujian telah disetujui penguji',
+      met: thesisRevision
+        ? thesisRevision.status === 'approved'
+        : fullThesisDoc?.status === 'approved' || scores.some((s) => s.is_finalized),
+      targetPage: 'thesis-revisions',
     },
     {
       key: 'final_doc',
@@ -230,7 +254,7 @@ export function YudisiumPage({ onNavigate }: YudisiumPageProps) {
     {
       key: 'academic_ok',
       label: 'Persyaratan akademik terpenuhi',
-      met: profile?.academic_status === 'active',
+      met: profile?.academic_status === 'active' || profile?.academic_status === 'graduated',
       targetPage: 'profile',
     },
   ];
@@ -311,103 +335,146 @@ export function YudisiumPage({ onNavigate }: YudisiumPageProps) {
     );
   }
 
+  const handleInnerNavigate = (pageId: string) => {
+    if (pageId === 'plagiarism') {
+      setActiveTab('plagiarism');
+      return;
+    }
+    if (pageId === 'yudisium') {
+      setActiveTab('yudisium');
+      return;
+    }
+    onNavigate?.(pageId);
+  };
+
   return (
     <div className="space-y-6 max-w-7xl">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold tracking-tight">Pengajuan Yudisium & Kelulusan</h1>
+          <h1 className="text-xl font-bold tracking-tight">Kelulusan & Yudisium</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Verifikasi kelengkapan seluruh syarat pasca sidang hingga validasi kelulusan resmi.
+            Verifikasi plagiasi pasca-ujian, cek kelengkapan seluruh syarat kelulusan, hingga pengajuan yudisium resmi.
           </p>
         </div>
-        <StatusBadge status={record?.status || 'incomplete'} />
+        <div className="flex items-center gap-3">
+          <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setActiveTab('yudisium')}
+              className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                activeTab === 'yudisium'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Kelulusan & Yudisium
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('plagiarism')}
+              className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                activeTab === 'plagiarism'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Verifikasi Plagiasi
+            </button>
+          </div>
+          <StatusBadge status={record?.status || 'incomplete'} />
+        </div>
       </div>
 
       {/* Step-by-Step Post-Defense Progress up to Final Yudisium */}
       <PostDefenseStepper
-        currentPage="yudisium"
+        currentPage={activeTab}
         defenseSchedule={defenseSchedule}
         defenseRegistration={defenseRegistration}
         scores={scores}
         fullThesisDoc={fullThesisDoc}
+        thesisRevision={thesisRevision}
         plagiarism={plagiarism}
         graduation={record}
-        onNavigate={onNavigate}
+        onNavigate={handleInnerNavigate}
       />
 
-      {record?.status === 'graduated' && (
-        <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/20 p-5 space-y-2 text-xs">
-          <p className="text-sm font-bold text-emerald-900 dark:text-emerald-200">
-            Selamat! Status Kelulusan Yudisium Anda Telah Divalidasi
-          </p>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-            <div>
-              <span className="text-slate-500">Periode Yudisium: </span>
-              <span className="font-semibold">{record.yudisium_period}</span>
-            </div>
-            <div>
-              <span className="text-slate-500">Tanggal Lulus: </span>
-              <span className="font-mono font-semibold">{formatDate(record.graduation_date)}</span>
-            </div>
-            <div>
-              <span className="text-slate-500">No. SK / Sertifikat: </span>
-              <span className="font-mono font-semibold">{record.certificate_number || '—'}</span>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {record?.admin_notes && (
-        <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 p-4 flex items-start gap-3 text-xs">
-          <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-          <div>
-            <p className="font-semibold">Catatan Admin Yudisium</p>
-            <p className="mt-0.5">{record.admin_notes}</p>
-          </div>
-        </div>
-      )}
-
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold">Checklist Kelengkapan Yudisium</h2>
-          {plagiarism?.status !== 'approved' && onNavigate && (
-            <button
-              type="button"
-              onClick={() => onNavigate('plagiarism')}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 dark:text-cyan-400 hover:underline"
-            >
-              <span>Selesaikan Cek Plagiasi</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {checklist.map((c) => (
-            <div
-              key={c.key}
-              className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2.5 text-xs"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                {c.met ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                )}
-                <span>{c.label}</span>
+      {activeTab === 'plagiarism' ? (
+        <PlagiarismPage embedded onNavigate={handleInnerNavigate} />
+      ) : (
+        <>
+          {record?.status === 'graduated' && (
+            <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/20 p-5 space-y-2 text-xs">
+              <p className="text-sm font-bold text-emerald-900 dark:text-emerald-200">
+                Selamat! Status Kelulusan Yudisium Anda Telah Divalidasi
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                <div>
+                  <span className="text-slate-500">Periode Yudisium: </span>
+                  <span className="font-semibold">{record.yudisium_period}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Tanggal Lulus: </span>
+                  <span className="font-mono font-semibold">{formatDate(record.graduation_date)}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500">No. SK / Sertifikat: </span>
+                  <span className="font-mono font-semibold">{record.certificate_number || '—'}</span>
+                </div>
               </div>
-              {!c.met && onNavigate && (
+            </div>
+          )}
+
+          {record?.admin_notes && (
+            <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 p-4 flex items-start gap-3 text-xs">
+              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-semibold">Catatan Admin Yudisium</p>
+                <p className="mt-0.5">{record.admin_notes}</p>
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold">Checklist Kelengkapan Kelulusan</h2>
+              {plagiarism?.status !== 'approved' && (
                 <button
                   type="button"
-                  onClick={() => onNavigate(c.targetPage)}
-                  className="text-[11px] font-medium text-blue-700 dark:text-cyan-400 hover:underline shrink-0"
+                  onClick={() => setActiveTab('plagiarism')}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 dark:text-cyan-400 hover:underline"
                 >
-                  Lengkapi
+                  <span>Selesaikan Cek Plagiasi</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
-          ))}
-        </div>
-      </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {checklist.map((c) => (
+                <div
+                  key={c.key}
+                  className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2.5 text-xs"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {c.met ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                    )}
+                    <span>{c.label}</span>
+                  </div>
+                  {!c.met && (
+                    <button
+                      type="button"
+                      onClick={() => handleInnerNavigate(c.targetPage)}
+                      className="text-[11px] font-medium text-blue-700 dark:text-cyan-400 hover:underline shrink-0"
+                    >
+                      Lengkapi
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
 
       {/* Side-by-Side Yudisium Document Upload & Realtime Preview */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -485,6 +552,8 @@ export function YudisiumPage({ onNavigate }: YudisiumPageProps) {
           />
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

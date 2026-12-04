@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Award,
-  Calendar,
   CheckCircle2,
   Clock,
   FileCheck2,
@@ -29,7 +28,6 @@ import type {
   GraduationRecord,
   Profile,
   Program,
-  SeminarRegistration,
   ThesisSubmission,
   ThesisSupervisor,
 } from '../../types/database';
@@ -40,7 +38,6 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (pageId: string) =>
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [submissions, setSubmissions] = useState<ThesisSubmission[]>([]);
   const [supervisors, setSupervisors] = useState<ThesisSupervisor[]>([]);
-  const [seminars, setSeminars] = useState<SeminarRegistration[]>([]);
   const [schedules, setSchedules] = useState<ExamSchedule[]>([]);
   const [graduations, setGraduations] = useState<GraduationRecord[]>([]);
   const [programs, setPrograms] = useState<Program[]>([]);
@@ -53,7 +50,6 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (pageId: string) =>
       { data: pData },
       { data: subData },
       { data: supData },
-      { data: semData },
       { data: schedData },
       { data: gradData },
       { data: progData },
@@ -63,7 +59,6 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (pageId: string) =>
         ? supabase.from('thesis_submissions').select('*').eq('program_id', profile!.program_id!)
         : supabase.from('thesis_submissions').select('*'),
       supabase.from('thesis_supervisors').select('*').eq('status', 'active'),
-      supabase.from('seminar_registrations').select('*'),
       supabase.from('exam_schedules').select('*'),
       supabase.from('graduation_records').select('*'),
       supabase.from('programs').select('*'),
@@ -72,7 +67,6 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (pageId: string) =>
     setProfiles((pData || []) as Profile[]);
     setSubmissions((subData || []) as ThesisSubmission[]);
     setSupervisors((supData || []) as ThesisSupervisor[]);
-    setSeminars((semData || []) as SeminarRegistration[]);
     setSchedules((schedData || []) as ExamSchedule[]);
     setGraduations((gradData || []) as GraduationRecord[]);
     setPrograms((progData || []) as Program[]);
@@ -143,8 +137,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (pageId: string) =>
     { label: 'Pengajuan Pending', value: pendingSubs.length, icon: Clock, page: 'submissions' },
     { label: 'Judul Approved', value: approvedSubs.length, icon: CheckCircle2, page: 'submissions' },
     { label: 'Mahasiswa Bimbingan', value: supervisedStudentIds.size, icon: Users, page: 'supervisors' },
-    { label: 'Seminar Proposal', value: seminars.length, icon: Calendar, page: 'admin-seminar' },
-    { label: 'Sidang Terjadwal', value: scheduledDefenses.length, icon: Award, page: 'exam-scheduling' },
+    { label: 'Ujian TA Terjadwal', value: scheduledDefenses.length, icon: Award, page: 'exam-scheduling' },
     { label: 'TA Selesai', value: completedTheses.length, icon: FileCheck2, page: 'reports' },
     { label: 'Yudisium / Lulus', value: graduatedCount, icon: GraduationCap, page: 'admin-yudisium' },
   ];
@@ -155,7 +148,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (pageId: string) =>
         <div>
           <h1 className="text-xl font-bold tracking-tight">Dashboard Administrator TAFlow</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Ringkasan metrik akademik, progres pengajuan tugas akhir, jadwal sidang, dan performa program studi.
+            Ringkasan metrik akademik, progres pengajuan tugas akhir, jadwal ujian tugas akhir, dan performa program studi.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -178,13 +171,13 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (pageId: string) =>
             onClick={() => onNavigate('exam-scheduling')}
             className="px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white"
           >
-            Buat Jadwal Sidang
+            Buat Jadwal Ujian TA
           </button>
         </div>
       </div>
 
-      {/* 10 Statistics Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
+      {/* 9 Statistics Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
         {kpis.map((k) => {
           const Icon = k.icon;
           return (

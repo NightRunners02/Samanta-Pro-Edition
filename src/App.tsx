@@ -13,9 +13,13 @@ import { TitleSubmissionPage } from './pages/student/TitleSubmissionPage';
 import { ThesisGuidancePage } from './pages/student/ThesisGuidancePage';
 import { ChapterProgressPage } from './pages/student/ChapterProgressPage';
 import { DocumentCenterPage } from './pages/student/DocumentCenterPage';
-import { SeminarProposalPage } from './pages/student/SeminarProposalPage';
 import { DefenseRegistrationPage } from './pages/student/DefenseRegistrationPage';
-import { PlagiarismPage } from './pages/student/PlagiarismPage';
+import {
+  ExamSchedulePage,
+  ExamScoresPage,
+  GraduationCertificatePage,
+  ThesisRevisionsPage,
+} from './pages/student/ExamGradSubPages';
 import { YudisiumPage } from './pages/student/YudisiumPage';
 
 // Lecturer Pages
@@ -38,7 +42,6 @@ import {
 } from './pages/admin/AdminOperationsPages';
 import {
   AdminDefensePage,
-  AdminSeminarPage,
   ExamSchedulingPage,
   ExaminerManagementPage,
 } from './pages/admin/ExamSchedulingPage';
@@ -94,7 +97,8 @@ function TAFlowRouter() {
   useEffect(() => {
     if (!profile) return;
     const allowed = getNavItemsForRole(profile.role_code);
-    if (!allowed.some((item) => item.id === activePage)) {
+    const isInternalStudentAlias = profile.role_code === 'student' && activePage === 'plagiarism';
+    if (!isInternalStudentAlias && !allowed.some((item) => item.id === activePage)) {
       setActivePage('dashboard');
     }
   }, [profile, activePage]);
@@ -137,7 +141,8 @@ function TAFlowRouter() {
   const renderPage = () => {
     // Role-based route guard
     const allowed = getNavItemsForRole(role);
-    const safePage = allowed.some((a) => a.id === activePage) ? activePage : 'dashboard';
+    const isInternalStudentAlias = role === 'student' && activePage === 'plagiarism';
+    const safePage = isInternalStudentAlias || allowed.some((a) => a.id === activePage) ? activePage : 'dashboard';
 
     switch (safePage) {
       case 'dashboard':
@@ -155,14 +160,20 @@ function TAFlowRouter() {
         return <ChapterProgressPage />;
       case 'documents':
         return <DocumentCenterPage />;
-      case 'seminar':
-        return <SeminarProposalPage onNavigate={setActivePage} />;
       case 'defense':
         return <DefenseRegistrationPage />;
+      case 'exam-schedule':
+        return <ExamSchedulePage />;
+      case 'exam-scores':
+        return <ExamScoresPage />;
+      case 'thesis-revisions':
+        return <ThesisRevisionsPage />;
       case 'plagiarism':
-        return <PlagiarismPage onNavigate={setActivePage} />;
+        return <YudisiumPage initialTab="plagiarism" onNavigate={setActivePage} />;
       case 'yudisium':
         return <YudisiumPage onNavigate={setActivePage} />;
+      case 'graduation-certificate':
+        return <GraduationCertificatePage />;
 
       // Lecturer
       case 'supervisees':
@@ -189,8 +200,6 @@ function TAFlowRouter() {
         return <AdminGuidancePage />;
       case 'document-verification':
         return <DocumentVerificationPage />;
-      case 'admin-seminar':
-        return <AdminSeminarPage />;
       case 'admin-defense':
         return <AdminDefensePage />;
       case 'exam-scheduling':

@@ -37,9 +37,10 @@ import type {
 
 interface PlagiarismPageProps {
   onNavigate?: (pageId: string) => void;
+  embedded?: boolean;
 }
 
-export function PlagiarismPage({ onNavigate }: PlagiarismPageProps) {
+export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageProps) {
   const { profile, systemSettings } = useAuth();
   const { showToast } = useToast();
 
@@ -336,28 +337,31 @@ export function PlagiarismPage({ onNavigate }: PlagiarismPageProps) {
 
   return (
     <div className="space-y-6 max-w-7xl">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight">Verifikasi Plagiasi (Pasca Sidang Akhir)</h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Unggah hasil pemeriksaan kemiripan naskah final setelah sidang akhir berakhir sebagai syarat menuju Yudisium. Batas maksimal prodi:{' '}
-            <span className="font-mono font-semibold">{maxAllowed}%</span>.
-          </p>
-        </div>
-        <StatusBadge status={record?.status || 'not_submitted'} />
-      </div>
+      {!embedded && (
+        <>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h1 className="text-xl font-bold tracking-tight">Verifikasi Plagiasi (Pasca Ujian TA)</h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Unggah hasil pemeriksaan kemiripan naskah final setelah ujian berakhir sebagai syarat menuju Yudisium. Batas maksimal prodi:{' '}
+                <span className="font-mono font-semibold">{maxAllowed}%</span>.
+              </p>
+            </div>
+            <StatusBadge status={record?.status || 'not_submitted'} />
+          </div>
 
-      {/* Step-by-Step Post-Defense Progress up to Final Yudisium */}
-      <PostDefenseStepper
-        currentPage="plagiarism"
-        defenseSchedule={defenseSchedule}
-        defenseRegistration={defenseRegistration}
-        scores={scores}
-        fullThesisDoc={fullThesisDoc}
-        plagiarism={record}
-        graduation={graduation}
-        onNavigate={onNavigate}
-      />
+          <PostDefenseStepper
+            currentPage="plagiarism"
+            defenseSchedule={defenseSchedule}
+            defenseRegistration={defenseRegistration}
+            scores={scores}
+            fullThesisDoc={fullThesisDoc}
+            plagiarism={record}
+            graduation={graduation}
+            onNavigate={onNavigate}
+          />
+        </>
+      )}
 
       {!defenseEnded && (
         <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">

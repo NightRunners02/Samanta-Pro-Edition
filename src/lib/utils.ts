@@ -52,18 +52,35 @@ export function formatRoleLabel(role?: RoleCode | string | null): string {
   }
 }
 
+export const CHAPTER_TITLES: Record<number, string> = {
+  1: 'BAB I – Pendahuluan',
+  2: 'BAB II – Tinjauan Pustaka',
+  3: 'BAB III – Metodologi Penelitian',
+  4: 'BAB IV – Hasil dan Pembahasan',
+  5: 'BAB V – Kesimpulan dan Saran',
+};
+
+export function isChapterConfirmed(status?: string | null): boolean {
+  return status === 'confirmed' || status === 'approved';
+}
+
+export function isChapterUnlocked(status?: string | null): boolean {
+  return status !== 'locked' && status !== 'not_started' && Boolean(status);
+}
+
 export const DOCUMENT_CATEGORY_LABELS: Record<DocumentCategory, string> = {
   proposal: 'Proposal',
-  chapter_1: 'Bab 1 — Pendahuluan',
-  chapter_2: 'Bab 2 — Tinjauan Pustaka',
-  chapter_3: 'Bab 3 — Metodologi',
-  chapter_4: 'Bab 4 — Hasil & Pembahasan',
-  chapter_5: 'Bab 5 — Kesimpulan',
-  full_thesis: 'Full Thesis',
+  chapter_1: 'BAB I – Pendahuluan',
+  chapter_2: 'BAB II – Tinjauan Pustaka',
+  chapter_3: 'BAB III – Metodologi Penelitian',
+  chapter_4: 'BAB IV – Hasil dan Pembahasan',
+  chapter_5: 'BAB V – Kesimpulan dan Saran',
+  full_thesis: 'Naskah Lengkap Tugas Akhir',
   research_letter: 'Surat Penelitian',
   payment_receipt: 'Bukti Pembayaran',
   seminar_document: 'Dokumen Seminar',
-  defense_document: 'Dokumen Sidang',
+  defense_document: 'Dokumen Ujian TA',
+  thesis_revision: 'Dokumen Revisi TA',
   plagiarism_report: 'Bukti Plagiasi',
   graduation_document: 'Dokumen Yudisium',
   supporting_document: 'Dokumen Pendukung',

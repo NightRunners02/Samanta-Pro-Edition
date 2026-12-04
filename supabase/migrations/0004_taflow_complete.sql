@@ -216,6 +216,7 @@ CREATE TABLE IF NOT EXISTS public.thesis_documents (
       'payment_receipt',
       'seminar_document',
       'defense_document',
+      'thesis_revision',
       'plagiarism_report',
       'graduation_document',
       'supporting_document'
@@ -237,6 +238,29 @@ CREATE TABLE IF NOT EXISTS public.thesis_documents (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+DO $$
+DECLARE
+  v_conname TEXT;
+BEGIN
+  FOR v_conname IN
+    SELECT c.conname FROM pg_constraint c
+    JOIN pg_class t ON c.conrelid = t.oid
+    JOIN pg_namespace n ON t.relnamespace = n.oid
+    WHERE n.nspname = 'public' AND t.relname = 'thesis_documents' AND c.contype = 'c'
+      AND pg_get_constraintdef(c.oid) ILIKE '%category%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.thesis_documents DROP CONSTRAINT IF EXISTS %I;', v_conname);
+  END LOOP;
+  ALTER TABLE public.thesis_documents ADD CONSTRAINT thesis_documents_category_check CHECK (
+    category IN (
+      'proposal', 'chapter_1', 'chapter_2', 'chapter_3', 'chapter_4', 'chapter_5',
+      'full_thesis', 'research_letter', 'payment_receipt', 'seminar_document',
+      'defense_document', 'thesis_revision', 'plagiarism_report', 'graduation_document',
+      'supporting_document'
+    )
+  );
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_documents_student ON public.thesis_documents(student_id);
 CREATE INDEX IF NOT EXISTS idx_documents_thesis ON public.thesis_documents(thesis_id);
 CREATE INDEX IF NOT EXISTS idx_documents_category ON public.thesis_documents(category);
@@ -246,14 +270,40 @@ CREATE TABLE IF NOT EXISTS public.document_reviews (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   document_id UUID NOT NULL REFERENCES public.thesis_documents(id) ON DELETE CASCADE,
   reviewer_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-  decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected', 'revision_required', 'comment')),
+  decision TEXT NOT NULL CHECK (
+    decision IN (
+      'waiting_review', 'waiting_confirmation', 'confirmed',
+      'approved', 'rejected', 'revision_required', 'comment'
+    )
+  ),
   comments TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+DO $$
+DECLARE
+  v_conname TEXT;
+BEGIN
+  FOR v_conname IN
+    SELECT c.conname FROM pg_constraint c
+    JOIN pg_class t ON c.conrelid = t.oid
+    JOIN pg_namespace n ON t.relnamespace = n.oid
+    WHERE n.nspname = 'public' AND t.relname = 'document_reviews' AND c.contype = 'c'
+      AND pg_get_constraintdef(c.oid) ILIKE '%decision%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.document_reviews DROP CONSTRAINT IF EXISTS %I;', v_conname);
+  END LOOP;
+  ALTER TABLE public.document_reviews ADD CONSTRAINT document_reviews_decision_check CHECK (
+    decision IN (
+      'waiting_review', 'waiting_confirmation', 'confirmed',
+      'approved', 'rejected', 'revision_required', 'comment'
+    )
+  );
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_doc_reviews_doc ON public.document_reviews(document_id);
 
--- 11. thesis_progress (Chapters 1 to 5)
+-- 11. thesis_progress (Sequential Chapters 1 to 5)
 CREATE TABLE IF NOT EXISTS public.thesis_progress (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   thesis_id UUID NOT NULL REFERENCES public.thesis_submissions(id) ON DELETE CASCADE,
@@ -261,8 +311,14 @@ CREATE TABLE IF NOT EXISTS public.thesis_progress (
   chapter_number INTEGER NOT NULL CHECK (chapter_number BETWEEN 1 AND 5),
   chapter_title TEXT NOT NULL,
   progress_percent INTEGER NOT NULL DEFAULT 0 CHECK (progress_percent BETWEEN 0 AND 100),
-  status TEXT NOT NULL DEFAULT 'not_started' CHECK (status IN ('not_started', 'in_progress', 'submitted', 'needs_revision', 'approved')),
+  status TEXT NOT NULL DEFAULT 'locked' CHECK (
+    status IN (
+      'locked', 'active', 'waiting_review', 'needs_revision', 'waiting_confirmation', 'confirmed',
+      'not_started', 'in_progress', 'submitted', 'approved'
+    )
+  ),
   latest_document_id UUID REFERENCES public.thesis_documents(id) ON DELETE SET NULL,
+  reviewer_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
   submitted_at TIMESTAMPTZ,
   reviewed_at TIMESTAMPTZ,
   approved_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
@@ -273,6 +329,56 @@ CREATE TABLE IF NOT EXISTS public.thesis_progress (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (thesis_id, chapter_number)
 );
+
+ALTER TABLE public.thesis_progress
+  ADD COLUMN IF NOT EXISTS reviewer_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL;
+
+DO $$
+DECLARE
+  v_conname TEXT;
+BEGIN
+  FOR v_conname IN
+    SELECT c.conname FROM pg_constraint c
+    JOIN pg_class t ON c.conrelid = t.oid
+    JOIN pg_namespace n ON t.relnamespace = n.oid
+    WHERE n.nspname = 'public' AND t.relname = 'thesis_progress' AND c.contype = 'c'
+      AND pg_get_constraintdef(c.oid) ILIKE '%status%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.thesis_progress DROP CONSTRAINT IF EXISTS %I;', v_conname);
+  END LOOP;
+  ALTER TABLE public.thesis_progress ADD CONSTRAINT thesis_progress_status_check CHECK (
+    status IN (
+      'locked', 'active', 'waiting_review', 'needs_revision', 'waiting_confirmation', 'confirmed',
+      'not_started', 'in_progress', 'submitted', 'approved'
+    )
+  );
+  -- Idempotently normalize legacy not_started / in_progress statuses with explicit WHERE clauses
+  UPDATE public.thesis_progress
+  SET status = 'active', progress_percent = 0
+  WHERE chapter_number = 1 AND status IN ('not_started', 'in_progress');
+
+  UPDATE public.thesis_progress tp
+  SET status = 'locked', progress_percent = 0
+  WHERE tp.chapter_number > 1
+    AND tp.status IN ('not_started', 'in_progress')
+    AND NOT EXISTS (
+      SELECT 1 FROM public.thesis_progress prev
+      WHERE prev.thesis_id = tp.thesis_id
+        AND prev.chapter_number = tp.chapter_number - 1
+        AND prev.status IN ('confirmed', 'approved')
+    );
+
+  UPDATE public.thesis_progress tp
+  SET status = 'active', progress_percent = 0
+  WHERE tp.chapter_number > 1
+    AND tp.status IN ('not_started', 'in_progress', 'locked')
+    AND EXISTS (
+      SELECT 1 FROM public.thesis_progress prev
+      WHERE prev.thesis_id = tp.thesis_id
+        AND prev.chapter_number = tp.chapter_number - 1
+        AND prev.status IN ('confirmed', 'approved')
+    );
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_progress_student ON public.thesis_progress(student_id);
 
@@ -585,6 +691,65 @@ CREATE INDEX IF NOT EXISTS idx_grad_certs_student ON public.graduation_certifica
 CREATE INDEX IF NOT EXISTS idx_grad_certs_record ON public.graduation_certificates(graduation_record_id, version DESC);
 CREATE INDEX IF NOT EXISTS idx_grad_certs_verify ON public.graduation_certificates(verification_code);
 
+-- 25. thesis_revisions (Post-Exam Revision Submissions & Examiner Verification)
+CREATE TABLE IF NOT EXISTS public.thesis_revisions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  thesis_id UUID NOT NULL REFERENCES public.thesis_submissions(id) ON DELETE CASCADE,
+  student_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  schedule_id UUID REFERENCES public.exam_schedules(id) ON DELETE SET NULL,
+  document_id UUID REFERENCES public.thesis_documents(id) ON DELETE SET NULL,
+  student_notes TEXT,
+  examiner_notes TEXT,
+  reviewed_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'submitted', 'needs_revision', 'approved')),
+  submitted_at TIMESTAMPTZ,
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (thesis_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_thesis_revisions_student ON public.thesis_revisions(student_id);
+CREATE INDEX IF NOT EXISTS idx_thesis_revisions_schedule ON public.thesis_revisions(schedule_id);
+
+-- 26. password_reset_challenges (Server-generated anti-bot math CAPTCHA for self-service recovery)
+CREATE TABLE IF NOT EXISTS public.password_reset_challenges (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  question TEXT NOT NULL,
+  expected_answer INTEGER NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pwd_reset_challenges_expires ON public.password_reset_challenges(expires_at);
+
+-- 27. password_reset_attempts (Rate limiting & temporary lockout tracking)
+CREATE TABLE IF NOT EXISTS public.password_reset_attempts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  scope TEXT NOT NULL,
+  attempt_key TEXT NOT NULL,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  locked_until TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (scope, attempt_key)
+);
+
+-- 28. password_reset_tokens (Short-lived single-use SHA-256 recovery tokens)
+CREATE TABLE IF NOT EXISTS public.password_reset_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  account_type TEXT NOT NULL CHECK (account_type IN ('student', 'lecturer')),
+  token_hash TEXT NOT NULL UNIQUE,
+  client_key TEXT,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pwd_reset_tokens_user ON public.password_reset_tokens(user_id, expires_at DESC);
+
 -- Attach updated_at triggers
 DO $$
 DECLARE
@@ -595,7 +760,7 @@ BEGIN
     'thesis_submissions', 'thesis_documents', 'thesis_progress', 'supervision_sessions',
     'seminar_registrations', 'defense_registrations', 'exam_schedules', 'exam_scores',
     'plagiarism_checks', 'graduation_records', 'system_settings', 'official_decrees',
-    'graduation_certificates'
+    'graduation_certificates', 'thesis_revisions', 'password_reset_attempts'
   ]
   LOOP
     EXECUTE format('DROP TRIGGER IF EXISTS trg_%I_updated_at ON public.%I;', tbl, tbl);
@@ -684,6 +849,23 @@ AS $$
     WHERE thesis_id = p_thesis_id
       AND lecturer_id = auth.uid()
   );
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_strict_examiner(p_thesis_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT COALESCE(public.current_user_role() <> 'supervisor', TRUE)
+    AND NOT public.is_assigned_supervisor(p_thesis_id)
+    AND EXISTS (
+      SELECT 1 FROM public.examiner_assignments
+      WHERE thesis_id = p_thesis_id
+        AND lecturer_id = auth.uid()
+        AND examiner_role IN ('chair', 'examiner_1', 'examiner_2')
+    );
 $$;
 
 CREATE OR REPLACE FUNCTION public.can_student_bootstrap_decree(p_thesis_id UUID, p_decree_type TEXT)
@@ -811,11 +993,11 @@ SET search_path = public
 AS $$
 DECLARE
   v_titles TEXT[] := ARRAY[
-    'Bab 1 — Pendahuluan',
-    'Bab 2 — Tinjauan Pustaka',
-    'Bab 3 — Metodologi Penelitian',
-    'Bab 4 — Hasil dan Pembahasan',
-    'Bab 5 — Kesimpulan'
+    'BAB I – Pendahuluan',
+    'BAB II – Tinjauan Pustaka',
+    'BAB III – Metodologi Penelitian',
+    'BAB IV – Hasil dan Pembahasan',
+    'BAB V – Kesimpulan dan Saran'
   ];
   i INTEGER;
 BEGIN
@@ -826,8 +1008,17 @@ BEGIN
     END IF;
 
     FOR i IN 1..5 LOOP
-      INSERT INTO public.thesis_progress (thesis_id, student_id, chapter_number, chapter_title)
-      VALUES (NEW.id, NEW.student_id, i, v_titles[i])
+      INSERT INTO public.thesis_progress (
+        thesis_id, student_id, chapter_number, chapter_title, status, progress_percent
+      )
+      VALUES (
+        NEW.id,
+        NEW.student_id,
+        i,
+        v_titles[i],
+        CASE WHEN i = 1 THEN 'active' ELSE 'locked' END,
+        0
+      )
       ON CONFLICT (thesis_id, chapter_number) DO NOTHING;
     END LOOP;
   END IF;
@@ -839,6 +1030,74 @@ DROP TRIGGER IF EXISTS trg_thesis_approved ON public.thesis_submissions;
 CREATE TRIGGER trg_thesis_approved
   BEFORE UPDATE ON public.thesis_submissions
   FOR EACH ROW EXECUTE FUNCTION public.handle_thesis_approved();
+
+-- Enforce strict sequential step-by-step chapter progression & progress_percent integrity
+CREATE OR REPLACE FUNCTION public.enforce_chapter_sequence()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_prev_status TEXT;
+BEGIN
+  IF NEW.chapter_number > 1 AND NEW.status IN (
+    'active', 'waiting_review', 'needs_revision', 'waiting_confirmation', 'confirmed',
+    'in_progress', 'submitted', 'approved'
+  ) THEN
+    SELECT status INTO v_prev_status
+    FROM public.thesis_progress
+    WHERE thesis_id = NEW.thesis_id
+      AND chapter_number = NEW.chapter_number - 1
+    LIMIT 1;
+
+    IF v_prev_status IS NULL OR v_prev_status NOT IN ('confirmed', 'approved') THEN
+      RAISE EXCEPTION 'Bab % belum dapat diakses atau diperiksa sebelum Bab % berstatus Dikonfirmasi oleh dosen pembimbing.',
+        NEW.chapter_number, NEW.chapter_number - 1;
+    END IF;
+  END IF;
+
+  IF NEW.status IN ('confirmed', 'approved') THEN
+    NEW.progress_percent := 100;
+    NEW.approved_at := COALESCE(NEW.approved_at, NOW());
+  ELSE
+    NEW.progress_percent := 0;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_chapter_sequence ON public.thesis_progress;
+CREATE TRIGGER trg_enforce_chapter_sequence
+  BEFORE INSERT OR UPDATE ON public.thesis_progress
+  FOR EACH ROW EXECUTE FUNCTION public.enforce_chapter_sequence();
+
+-- Automatically unlock next chapter once previous chapter is confirmed by supervisor
+CREATE OR REPLACE FUNCTION public.unlock_next_thesis_chapter()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF NEW.status IN ('confirmed', 'approved')
+     AND (OLD.status IS NULL OR OLD.status NOT IN ('confirmed', 'approved'))
+     AND NEW.chapter_number < 5 THEN
+    UPDATE public.thesis_progress
+    SET status = 'active'
+    WHERE thesis_id = NEW.thesis_id
+      AND chapter_number = NEW.chapter_number + 1
+      AND status IN ('locked', 'not_started');
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_unlock_next_thesis_chapter ON public.thesis_progress;
+CREATE TRIGGER trg_unlock_next_thesis_chapter
+  AFTER UPDATE ON public.thesis_progress
+  FOR EACH ROW EXECUTE FUNCTION public.unlock_next_thesis_chapter();
 
 CREATE OR REPLACE FUNCTION public.handle_supervisor_assigned()
 RETURNS TRIGGER
@@ -1375,6 +1634,502 @@ END;
 $$;
 
 GRANT EXECUTE ON FUNCTION public.admin_update_user_email(UUID, TEXT) TO authenticated;
+
+-- Password strength validator shared by Admin Reset & Self-Service Password Reset
+CREATE OR REPLACE FUNCTION public.validate_taflow_password_strength(p_password TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_pwd TEXT := COALESCE(p_password, '');
+BEGIN
+  IF LENGTH(v_pwd) < 8 THEN
+    RETURN 'Password minimal 8 karakter.';
+  END IF;
+  IF v_pwd !~ '[A-Z]' THEN
+    RETURN 'Password harus mengandung minimal 1 huruf besar (A-Z).';
+  END IF;
+  IF v_pwd !~ '[a-z]' THEN
+    RETURN 'Password harus mengandung minimal 1 huruf kecil (a-z).';
+  END IF;
+  IF v_pwd !~ '[0-9]' THEN
+    RETURN 'Password harus mengandung minimal 1 angka (0-9).';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+-- Rate-limit helper: check if scope+key is currently locked
+CREATE OR REPLACE FUNCTION public.check_password_reset_lock(p_scope TEXT, p_key TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_locked_until TIMESTAMPTZ;
+  v_mins INTEGER;
+BEGIN
+  IF NULLIF(TRIM(COALESCE(p_key, '')), '') IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT locked_until INTO v_locked_until
+  FROM public.password_reset_attempts
+  WHERE scope = p_scope AND attempt_key = p_key;
+
+  IF v_locked_until IS NOT NULL AND v_locked_until > NOW() THEN
+    v_mins := GREATEST(1, CEIL(EXTRACT(EPOCH FROM (v_locked_until - NOW())) / 60.0)::INTEGER);
+    RETURN 'Terlalu banyak percobaan gagal. Silakan coba lagi dalam ' || v_mins || ' menit.';
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
+
+-- Rate-limit helper: record failed attempt and enforce cooldown lock
+CREATE OR REPLACE FUNCTION public.record_password_reset_failure(
+  p_scope TEXT,
+  p_key TEXT,
+  p_max_attempts INTEGER DEFAULT 5,
+  p_window_minutes INTEGER DEFAULT 15,
+  p_lock_minutes INTEGER DEFAULT 15
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_existing public.password_reset_attempts%ROWTYPE;
+  v_new_count INTEGER;
+BEGIN
+  IF NULLIF(TRIM(COALESCE(p_key, '')), '') IS NULL THEN
+    RETURN;
+  END IF;
+
+  SELECT * INTO v_existing
+  FROM public.password_reset_attempts
+  WHERE scope = p_scope AND attempt_key = p_key
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    INSERT INTO public.password_reset_attempts (scope, attempt_key, failed_count, window_started_at, locked_until)
+    VALUES (p_scope, p_key, 1, NOW(), CASE WHEN p_max_attempts <= 1 THEN NOW() + make_interval(mins => p_lock_minutes) ELSE NULL END);
+    RETURN;
+  END IF;
+
+  IF v_existing.window_started_at < NOW() - make_interval(mins => p_window_minutes)
+     OR (v_existing.locked_until IS NOT NULL AND v_existing.locked_until <= NOW()) THEN
+    v_new_count := 1;
+    UPDATE public.password_reset_attempts
+    SET
+      failed_count = v_new_count,
+      window_started_at = NOW(),
+      locked_until = CASE WHEN v_new_count >= p_max_attempts THEN NOW() + make_interval(mins => p_lock_minutes) ELSE NULL END
+    WHERE id = v_existing.id;
+  ELSE
+    v_new_count := v_existing.failed_count + 1;
+    UPDATE public.password_reset_attempts
+    SET
+      failed_count = v_new_count,
+      locked_until = CASE WHEN v_new_count >= p_max_attempts THEN NOW() + make_interval(mins => p_lock_minutes) ELSE locked_until END
+    WHERE id = v_existing.id;
+  END IF;
+END;
+$$;
+
+-- Rate-limit helper: clear attempt counter after successful verification
+CREATE OR REPLACE FUNCTION public.clear_password_reset_attempts(p_scope TEXT, p_key TEXT)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF NULLIF(TRIM(COALESCE(p_key, '')), '') IS NULL THEN
+    RETURN;
+  END IF;
+
+  DELETE FROM public.password_reset_attempts
+  WHERE scope = p_scope AND attempt_key = p_key;
+END;
+$$;
+
+-- Stage 0: Create single-use server-backed anti-bot arithmetic CAPTCHA
+CREATE OR REPLACE FUNCTION public.create_password_reset_challenge()
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_a INTEGER := 10 + FLOOR(RANDOM() * 20)::INTEGER;
+  v_b INTEGER := 1 + FLOOR(RANDOM() * 15)::INTEGER;
+  v_use_add BOOLEAN := (RANDOM() >= 0.35);
+  v_question TEXT;
+  v_answer INTEGER;
+  v_challenge_id UUID;
+BEGIN
+  DELETE FROM public.password_reset_challenges
+  WHERE expires_at < NOW() - INTERVAL '1 hour';
+
+  IF v_use_add THEN
+    v_question := v_a::text || ' + ' || v_b::text || ' = ?';
+    v_answer := v_a + v_b;
+  ELSE
+    IF v_a <= v_b THEN
+      v_a := v_b + 5;
+    END IF;
+    v_question := v_a::text || ' - ' || v_b::text || ' = ?';
+    v_answer := v_a - v_b;
+  END IF;
+
+  INSERT INTO public.password_reset_challenges (question, expected_answer, expires_at)
+  VALUES (v_question, v_answer, NOW() + INTERVAL '5 minutes')
+  RETURNING id INTO v_challenge_id;
+
+  RETURN jsonb_build_object(
+    'challenge_id', v_challenge_id,
+    'question', v_question
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.create_password_reset_challenge() TO anon, authenticated;
+
+-- Stage 1: Verify identity (NIM or NIDN/NIP + Full Name + Anti-bot challenge, NO email/OTP/WhatsApp)
+CREATE OR REPLACE FUNCTION public.verify_account_for_password_reset(
+  p_account_type TEXT,
+  p_identifier TEXT,
+  p_full_name TEXT,
+  p_challenge_id UUID,
+  p_challenge_answer INTEGER,
+  p_client_key TEXT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth, extensions
+AS $$
+DECLARE
+  v_account_type TEXT := LOWER(TRIM(COALESCE(p_account_type, '')));
+  v_identifier TEXT := TRIM(COALESCE(p_identifier, ''));
+  v_norm_name TEXT := REGEXP_REPLACE(LOWER(TRIM(COALESCE(p_full_name, ''))), '\s+', ' ', 'g');
+  v_client_key TEXT := NULLIF(TRIM(COALESCE(p_client_key, '')), '');
+  v_attempt_key TEXT;
+  v_lock_msg TEXT;
+  v_challenge public.password_reset_challenges%ROWTYPE;
+  v_profile public.profiles%ROWTYPE;
+  v_raw_token TEXT;
+  v_token_hash TEXT;
+BEGIN
+  IF v_account_type NOT IN ('student', 'lecturer') THEN
+    RETURN jsonb_build_object('success', FALSE, 'error', 'Jenis akun tidak valid.');
+  END IF;
+
+  IF v_identifier = '' OR v_norm_name = '' THEN
+    RETURN jsonb_build_object('success', FALSE, 'error', 'Nomor identitas dan Nama Lengkap wajib diisi.');
+  END IF;
+
+  v_attempt_key := v_account_type || ':' || LOWER(v_identifier);
+
+  v_lock_msg := public.check_password_reset_lock('client', v_client_key);
+  IF v_lock_msg IS NOT NULL THEN
+    RETURN jsonb_build_object('success', FALSE, 'locked', TRUE, 'error', v_lock_msg);
+  END IF;
+
+  v_lock_msg := public.check_password_reset_lock('identify', v_attempt_key);
+  IF v_lock_msg IS NOT NULL THEN
+    RETURN jsonb_build_object('success', FALSE, 'locked', TRUE, 'error', v_lock_msg);
+  END IF;
+
+  IF p_challenge_id IS NULL OR p_challenge_answer IS NULL THEN
+    PERFORM public.record_password_reset_failure('client', v_client_key, 8, 15, 10);
+    RETURN jsonb_build_object('success', FALSE, 'error', 'Silakan selesaikan verifikasi keamanan (CAPTCHA) terlebih dahulu.');
+  END IF;
+
+  SELECT * INTO v_challenge
+  FROM public.password_reset_challenges
+  WHERE id = p_challenge_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_challenge.used_at IS NOT NULL OR v_challenge.expires_at <= NOW() OR v_challenge.expected_answer <> p_challenge_answer THEN
+    IF FOUND AND v_challenge.used_at IS NULL THEN
+      UPDATE public.password_reset_challenges
+      SET used_at = NOW()
+      WHERE id = v_challenge.id;
+    END IF;
+
+    PERFORM public.record_password_reset_failure('client', v_client_key, 8, 15, 10);
+    INSERT INTO public.activity_logs (user_id, actor_name, actor_role, action, entity, metadata)
+    VALUES (
+      NULL,
+      COALESCE(NULLIF(TRIM(p_full_name), ''), 'Guest'),
+      'anonymous',
+      'self_password_reset_failed',
+      'auth_users',
+      jsonb_build_object('reason', 'invalid_captcha', 'account_type', v_account_type, 'identifier', v_identifier)
+    );
+    RETURN jsonb_build_object('success', FALSE, 'error', 'Jawaban verifikasi keamanan (CAPTCHA) tidak sesuai atau sudah kedaluwarsa. Silakan coba lagi.');
+  END IF;
+
+  UPDATE public.password_reset_challenges
+  SET used_at = NOW()
+  WHERE id = v_challenge.id;
+
+  SELECT * INTO v_profile
+  FROM public.profiles
+  WHERE is_active = TRUE
+    AND LOWER(TRIM(COALESCE(nim_nip, ''))) = LOWER(v_identifier)
+    AND REGEXP_REPLACE(LOWER(TRIM(COALESCE(full_name, ''))), '\s+', ' ', 'g') = v_norm_name
+    AND (
+      (v_account_type = 'student' AND role_code = 'student')
+      OR (v_account_type = 'lecturer' AND role_code IN ('supervisor', 'examiner', 'program_admin'))
+    )
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    PERFORM public.record_password_reset_failure('identify', v_attempt_key, 5, 15, 15);
+    PERFORM public.record_password_reset_failure('client', v_client_key, 8, 15, 10);
+    INSERT INTO public.activity_logs (user_id, actor_name, actor_role, action, entity, metadata)
+    VALUES (
+      NULL,
+      TRIM(p_full_name),
+      'anonymous',
+      'self_password_reset_failed',
+      'auth_users',
+      jsonb_build_object('reason', 'identity_mismatch', 'account_type', v_account_type, 'identifier', v_identifier)
+    );
+    RETURN jsonb_build_object(
+      'success', FALSE,
+      'error', CASE
+        WHEN v_account_type = 'student' THEN 'Data mahasiswa tidak ditemukan atau Nama Lengkap tidak sesuai dengan NIM yang dimasukkan.'
+        ELSE 'Data dosen / tenaga kependidikan tidak ditemukan atau Nama Lengkap tidak sesuai dengan NIDN/NIP yang dimasukkan.'
+      END
+    );
+  END IF;
+
+  PERFORM public.clear_password_reset_attempts('identify', v_attempt_key);
+  PERFORM public.clear_password_reset_attempts('client', v_client_key);
+
+  UPDATE public.password_reset_tokens
+  SET used_at = NOW()
+  WHERE user_id = v_profile.id AND used_at IS NULL;
+
+  v_raw_token := encode(gen_random_bytes(32), 'hex');
+  v_token_hash := encode(digest(v_raw_token, 'sha256'), 'hex');
+
+  INSERT INTO public.password_reset_tokens (user_id, account_type, token_hash, client_key, expires_at)
+  VALUES (v_profile.id, v_account_type, v_token_hash, v_client_key, NOW() + INTERVAL '10 minutes');
+
+  RETURN jsonb_build_object(
+    'success', TRUE,
+    'reset_token', v_raw_token,
+    'account_type', v_account_type,
+    'identifier', v_profile.nim_nip,
+    'full_name', v_profile.full_name,
+    'expires_in_seconds', 600
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.verify_account_for_password_reset(TEXT, TEXT, TEXT, UUID, INTEGER, TEXT) TO anon, authenticated;
+
+-- Stage 2 & 3: Validate strength, verify single-use SHA-256 token, update password in auth.users, log audit event
+CREATE OR REPLACE FUNCTION public.complete_self_password_reset(
+  p_reset_token TEXT,
+  p_new_password TEXT,
+  p_confirm_password TEXT,
+  p_client_key TEXT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth, extensions
+AS $$
+DECLARE
+  v_clean_token TEXT := TRIM(COALESCE(p_reset_token, ''));
+  v_client_key TEXT := NULLIF(TRIM(COALESCE(p_client_key, '')), '');
+  v_lock_msg TEXT;
+  v_pwd_error TEXT;
+  v_token_hash TEXT;
+  v_token_row public.password_reset_tokens%ROWTYPE;
+  v_profile public.profiles%ROWTYPE;
+BEGIN
+  v_lock_msg := public.check_password_reset_lock('reset_token', v_client_key);
+  IF v_lock_msg IS NOT NULL THEN
+    RETURN jsonb_build_object('success', FALSE, 'locked', TRUE, 'error', v_lock_msg);
+  END IF;
+
+  IF COALESCE(p_new_password, '') <> COALESCE(p_confirm_password, '') THEN
+    RETURN jsonb_build_object('success', FALSE, 'error', 'Password Baru dan Konfirmasi Password Baru tidak sama.');
+  END IF;
+
+  v_pwd_error := public.validate_taflow_password_strength(p_new_password);
+  IF v_pwd_error IS NOT NULL THEN
+    RETURN jsonb_build_object('success', FALSE, 'error', v_pwd_error);
+  END IF;
+
+  IF v_clean_token = '' THEN
+    PERFORM public.record_password_reset_failure('reset_token', v_client_key, 5, 15, 15);
+    RETURN jsonb_build_object('success', FALSE, 'error', 'Token pemulihan tidak ditemukan. Silakan ulangi tahap identifikasi akun.');
+  END IF;
+
+  v_token_hash := encode(digest(v_clean_token, 'sha256'), 'hex');
+
+  SELECT * INTO v_token_row
+  FROM public.password_reset_tokens
+  WHERE token_hash = v_token_hash
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_token_row.used_at IS NOT NULL OR v_token_row.expires_at <= NOW() THEN
+    PERFORM public.record_password_reset_failure('reset_token', v_client_key, 5, 15, 15);
+    INSERT INTO public.activity_logs (user_id, actor_name, actor_role, action, entity, metadata)
+    VALUES (
+      NULL,
+      'Guest',
+      'anonymous',
+      'self_password_reset_failed',
+      'auth_users',
+      jsonb_build_object('reason', 'invalid_or_expired_token')
+    );
+    RETURN jsonb_build_object('success', FALSE, 'error', 'Sesi pemulihan password sudah kedaluwarsa atau tidak valid. Silakan ulangi tahap identifikasi akun.');
+  END IF;
+
+  SELECT * INTO v_profile
+  FROM public.profiles
+  WHERE id = v_token_row.user_id
+    AND is_active = TRUE
+    AND role_code <> 'super_admin';
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('success', FALSE, 'error', 'Akun tidak aktif atau tidak diizinkan melakukan pemulihan mandiri.');
+  END IF;
+
+  UPDATE public.password_reset_tokens
+  SET used_at = NOW()
+  WHERE id = v_token_row.id;
+
+  UPDATE auth.users
+  SET
+    encrypted_password = crypt(p_new_password, gen_salt('bf')),
+    email_confirmed_at = COALESCE(email_confirmed_at, NOW()),
+    updated_at = NOW()
+  WHERE id = v_profile.id;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('success', FALSE, 'error', 'Data autentikasi pengguna tidak ditemukan.');
+  END IF;
+
+  PERFORM public.clear_password_reset_attempts('reset_token', v_client_key);
+  PERFORM public.clear_password_reset_attempts('client', v_client_key);
+
+  INSERT INTO public.activity_logs (user_id, actor_name, actor_role, action, entity, entity_id, metadata)
+  VALUES (
+    v_profile.id,
+    v_profile.full_name,
+    v_profile.role_code,
+    'self_password_reset_success',
+    'auth_users',
+    v_profile.id,
+    jsonb_build_object(
+      'method', 'self_service_identity',
+      'account_type', v_token_row.account_type,
+      'identifier', v_profile.nim_nip
+    )
+  );
+
+  RETURN jsonb_build_object(
+    'success', TRUE,
+    'message', 'Password berhasil diperbarui. Silakan masuk menggunakan password baru.',
+    'identifier', v_profile.nim_nip
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.complete_self_password_reset(TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+
+-- Superadmin-only password reset RPC for Student & Lecturer Management
+CREATE OR REPLACE FUNCTION public.admin_reset_user_password(
+  p_target_user_id UUID,
+  p_new_password TEXT,
+  p_confirm_password TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth, extensions
+AS $$
+DECLARE
+  v_caller_role TEXT;
+  v_actor_name TEXT;
+  v_target public.profiles%ROWTYPE;
+  v_pwd_error TEXT;
+BEGIN
+  v_caller_role := public.current_user_role();
+  IF v_caller_role <> 'super_admin' THEN
+    RAISE EXCEPTION 'Unauthorized: hanya Superadmin yang dapat mereset password pengguna.';
+  END IF;
+
+  IF COALESCE(p_new_password, '') <> COALESCE(p_confirm_password, '') THEN
+    RAISE EXCEPTION 'Password Baru dan Konfirmasi Password Baru tidak sama.';
+  END IF;
+
+  v_pwd_error := public.validate_taflow_password_strength(p_new_password);
+  IF v_pwd_error IS NOT NULL THEN
+    RAISE EXCEPTION '%', v_pwd_error;
+  END IF;
+
+  SELECT * INTO v_target
+  FROM public.profiles
+  WHERE id = p_target_user_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Akun pengguna tidak ditemukan.';
+  END IF;
+
+  IF v_target.role_code NOT IN ('student', 'supervisor', 'examiner') THEN
+    RAISE EXCEPTION 'Reset password dari menu ini hanya berlaku untuk akun Mahasiswa dan Dosen.';
+  END IF;
+
+  UPDATE auth.users
+  SET
+    encrypted_password = crypt(p_new_password, gen_salt('bf')),
+    email_confirmed_at = COALESCE(email_confirmed_at, NOW()),
+    updated_at = NOW()
+  WHERE id = p_target_user_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Akun autentikasi pengguna tidak ditemukan.';
+  END IF;
+
+  SELECT full_name INTO v_actor_name FROM public.profiles WHERE id = auth.uid();
+
+  INSERT INTO public.activity_logs (user_id, actor_name, actor_role, action, entity, entity_id, metadata)
+  VALUES (
+    auth.uid(),
+    COALESCE(v_actor_name, 'Superadmin'),
+    'super_admin',
+    'admin_password_reset',
+    'auth_users',
+    p_target_user_id,
+    jsonb_build_object(
+      'target_name', v_target.full_name,
+      'target_role', v_target.role_code,
+      'target_identifier', v_target.nim_nip
+    )
+  );
+
+  RETURN jsonb_build_object(
+    'success', TRUE,
+    'message', 'Password akun berhasil diperbarui.'
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.admin_reset_user_password(UUID, TEXT, TEXT) TO authenticated;
 
 -- Admin-only role assignment RPC
 CREATE OR REPLACE FUNCTION public.admin_update_user_role(p_target_user_id UUID, p_new_role_code TEXT)
@@ -1974,7 +2729,7 @@ CREATE POLICY "examiners_write" ON public.examiner_assignments FOR ALL USING (
   public.is_program_admin() OR lecturer_id = auth.uid()
 );
 
--- Exam Scores RLS (Students can view their scores, NEVER modify them)
+-- Exam Scores RLS (Students can view their scores; ONLY assigned strict examiners or admins can grade)
 DROP POLICY IF EXISTS "scores_select" ON public.exam_scores;
 CREATE POLICY "scores_select" ON public.exam_scores FOR SELECT USING (
   examiner_id = auth.uid()
@@ -1985,14 +2740,39 @@ CREATE POLICY "scores_select" ON public.exam_scores FOR SELECT USING (
 
 DROP POLICY IF EXISTS "scores_insert_examiner" ON public.exam_scores;
 CREATE POLICY "scores_insert_examiner" ON public.exam_scores FOR INSERT WITH CHECK (
-  (examiner_id = auth.uid() AND public.is_assigned_examiner(thesis_id))
+  (examiner_id = auth.uid() AND public.is_strict_examiner(thesis_id))
   OR public.is_program_admin()
 );
 
 DROP POLICY IF EXISTS "scores_update_examiner" ON public.exam_scores;
 CREATE POLICY "scores_update_examiner" ON public.exam_scores FOR UPDATE USING (
-  (examiner_id = auth.uid() AND public.is_assigned_examiner(thesis_id))
+  (examiner_id = auth.uid() AND public.is_strict_examiner(thesis_id))
   OR public.is_program_admin()
+);
+
+-- Thesis Revisions RLS (Post-Exam Revision Workflow)
+ALTER TABLE public.thesis_revisions ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "thesis_revisions_select" ON public.thesis_revisions;
+CREATE POLICY "thesis_revisions_select" ON public.thesis_revisions FOR SELECT USING (
+  student_id = auth.uid()
+  OR public.is_program_admin()
+  OR public.is_assigned_supervisor(thesis_id)
+  OR public.is_assigned_examiner(thesis_id)
+);
+
+DROP POLICY IF EXISTS "thesis_revisions_insert" ON public.thesis_revisions;
+CREATE POLICY "thesis_revisions_insert" ON public.thesis_revisions FOR INSERT WITH CHECK (
+  student_id = auth.uid()
+  OR public.is_program_admin()
+  OR public.is_strict_examiner(thesis_id)
+);
+
+DROP POLICY IF EXISTS "thesis_revisions_update" ON public.thesis_revisions;
+CREATE POLICY "thesis_revisions_update" ON public.thesis_revisions FOR UPDATE USING (
+  student_id = auth.uid()
+  OR public.is_program_admin()
+  OR public.is_strict_examiner(thesis_id)
 );
 
 -- Plagiarism Checks RLS
@@ -2116,6 +2896,11 @@ CREATE POLICY "graduation_certificates_delete_admin" ON public.graduation_certif
   public.is_program_admin()
 );
 
+-- Internal Password Reset Security Tables (Strictly locked down; accessed only via SECURITY DEFINER RPCs)
+ALTER TABLE public.password_reset_challenges ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.password_reset_attempts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.password_reset_tokens ENABLE ROW LEVEL SECURITY;
+
 -- ============================================================================
 -- SECTION 6B: POSTGRESQL TABLE, SCHEMA & SEQUENCE GRANTS (REQUIRED FOR SUPABASE)
 -- ============================================================================
@@ -2156,7 +2941,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
   public.graduation_records,
   public.notifications,
   public.official_decrees,
-  public.graduation_certificates
+  public.graduation_certificates,
+  public.thesis_revisions
 TO authenticated;
 
 -- Activity logs remain immutable (append-only for authenticated)
@@ -2297,7 +3083,8 @@ BEGIN
     'notifications',
     'system_settings',
     'official_decrees',
-    'graduation_certificates'
+    'graduation_certificates',
+    'thesis_revisions'
   ]
   LOOP
     BEGIN
@@ -2320,9 +3107,9 @@ END $$;
 INSERT INTO public.roles (code, name, description, permissions) VALUES
   ('super_admin', 'Super Admin', 'Full institutional system administration across all faculties and programs.', '["*"]'::jsonb),
   ('program_admin', 'Admin Program Studi', 'Manages students, lecturers, submissions, scheduling, scoring, plagiarism, and yudisium for assigned program.', '["program.*"]'::jsonb),
-  ('supervisor', 'Dosen Pembimbing', 'Supervises assigned students, reviews titles/chapters, conducts guidance sessions, approves seminar/defense.', '["supervision.*"]'::jsonb),
-  ('examiner', 'Dosen Penguji', 'Evaluates scheduled seminars and final defenses, submits rubric scores and revision notes.', '["examination.*"]'::jsonb),
-  ('student', 'Mahasiswa', 'Submits thesis title, uploads chapters/documents, attends guidance, registers for seminar, defense, and yudisium.', '["thesis.*"]'::jsonb)
+  ('supervisor', 'Dosen Pembimbing', 'Supervises assigned students, conducts guidance sessions, and reviews/confirms sequential chapters 1-5.', '["supervision.*"]'::jsonb),
+  ('examiner', 'Dosen Penguji', 'Evaluates final thesis examinations, submits rubric scores, and verifies post-exam thesis revisions.', '["examination.*"]'::jsonb),
+  ('student', 'Mahasiswa', 'Submits thesis title, uploads sequential chapters, attends guidance, registers for final exam, revision, and yudisium.', '["thesis.*"]'::jsonb)
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO public.departments (code, name, dean_name) VALUES
@@ -2385,16 +3172,13 @@ INSERT INTO public.submission_requirements (program_id, stage, title, descriptio
 SELECT NULL, 'title_submission', 'Lulus Mata Kuliah Metodologi Penelitian', 'Telah menyelesaikan mata kuliah wajib Metodologi Penelitian.', 'academic', 'mandatory_course', 'Metodologi Penelitian', TRUE, 4
 WHERE NOT EXISTS (SELECT 1 FROM public.submission_requirements WHERE stage = 'title_submission' AND rule_key = 'mandatory_course');
 
-INSERT INTO public.submission_requirements (program_id, stage, title, description, requirement_type, rule_key, rule_value, is_required, sort_order)
-SELECT NULL, 'seminar_proposal', 'Bab 1 s/d Bab 3 Disetujui Pembimbing', 'Bab 1 (Pendahuluan), Bab 2 (Tinjauan Pustaka), dan Bab 3 (Metodologi Penelitian) telah diverifikasi dan disetujui oleh dosen pembimbing.', 'document', 'chapters_1_3_approved', '3', TRUE, 1
-WHERE NOT EXISTS (SELECT 1 FROM public.submission_requirements WHERE stage = 'seminar_proposal' AND rule_key = 'chapters_1_3_approved');
+-- Deactivate deprecated seminar_proposal requirements cleanly with explicit WHERE
+UPDATE public.submission_requirements
+SET is_active = FALSE
+WHERE stage = 'seminar_proposal';
 
 INSERT INTO public.submission_requirements (program_id, stage, title, description, requirement_type, rule_key, rule_value, is_required, sort_order)
-SELECT NULL, 'seminar_proposal', 'Persetujuan Seminar Proposal Pembimbing', 'Dosen pembimbing telah memberikan persetujuan (ACC) untuk mengikuti seminar proposal.', 'academic', 'supervisor_approval', 'true', TRUE, 2
-WHERE NOT EXISTS (SELECT 1 FROM public.submission_requirements WHERE stage = 'seminar_proposal' AND rule_key = 'supervisor_approval');
-
-INSERT INTO public.submission_requirements (program_id, stage, title, description, requirement_type, rule_key, rule_value, is_required, sort_order)
-SELECT NULL, 'defense_registration', 'Seluruh Bab 1 - 5 Disetujui', 'Seluruh bab tugas akhir telah diverifikasi dan disetujui oleh dosen pembimbing.', 'document', 'chapters_approved', '5', TRUE, 1
+SELECT NULL, 'defense_registration', 'Seluruh Bab 1 - 5 Dikonfirmasi', 'Seluruh bab tugas akhir (BAB I s/d BAB V) telah diperiksa dan dikonfirmasi oleh dosen pembimbing.', 'document', 'chapters_approved', '5', TRUE, 1
 WHERE NOT EXISTS (SELECT 1 FROM public.submission_requirements WHERE stage = 'defense_registration' AND rule_key = 'chapters_approved');
 
 INSERT INTO public.submission_requirements (program_id, stage, title, description, requirement_type, rule_key, rule_value, is_required, sort_order)

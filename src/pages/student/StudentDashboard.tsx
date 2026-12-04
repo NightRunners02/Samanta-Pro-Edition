@@ -31,7 +31,7 @@ import {
   isSupervisorDecreeEligible,
 } from '../../lib/decreeService';
 import { supabase } from '../../lib/supabase';
-import { cn, formatDate, formatDateTime } from '../../lib/utils';
+import { cn, formatDate, formatDateTime, isChapterConfirmed } from '../../lib/utils';
 import type {
   ActivityLog,
   AppNotification,
@@ -44,9 +44,9 @@ import type {
   GraduationRecord,
   OfficialDecree,
   PlagiarismCheck,
-  SeminarRegistration,
   SupervisionSession,
   ThesisProgress,
+  ThesisRevision,
   ThesisSubmission,
   ThesisSupervisor,
 } from '../../types/database';
@@ -71,8 +71,8 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
   const [supervisors, setSupervisors] = useState<ThesisSupervisor[]>([]);
   const [chapters, setChapters] = useState<ThesisProgress[]>([]);
   const [sessions, setSessions] = useState<SupervisionSession[]>([]);
-  const [seminar, setSeminar] = useState<SeminarRegistration | null>(null);
   const [defense, setDefense] = useState<DefenseRegistration | null>(null);
+  const [thesisRevision, setThesisRevision] = useState<ThesisRevision | null>(null);
   const [schedules, setSchedules] = useState<ExamSchedule[]>([]);
   const [scores, setScores] = useState<ExamScore[]>([]);
   const [plagiarism, setPlagiarism] = useState<PlagiarismCheck | null>(null);
@@ -132,8 +132,8 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
         { data: supData },
         { data: chapData },
         { data: sessData },
-        { data: semData },
         { data: defData },
+        { data: revData },
         { data: scoreData },
         { data: plagData },
         { data: gradData },
@@ -157,18 +157,16 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
           .eq('thesis_id', currentThesis.id)
           .order('scheduled_date', { ascending: false }),
         supabase
-          .from('seminar_registrations')
+          .from('defense_registrations')
           .select('*')
           .eq('thesis_id', currentThesis.id)
           .order('created_at', { ascending: false })
           .limit(1)
           .maybeSingle(),
         supabase
-          .from('defense_registrations')
+          .from('thesis_revisions')
           .select('*')
           .eq('thesis_id', currentThesis.id)
-          .order('created_at', { ascending: false })
-          .limit(1)
           .maybeSingle(),
         supabase.from('exam_scores').select('*').eq('thesis_id', currentThesis.id),
         supabase
@@ -204,8 +202,8 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
       setSupervisors((supData || []) as ThesisSupervisor[]);
       setChapters((chapData || []) as ThesisProgress[]);
       setSessions((sessData || []) as SupervisionSession[]);
-      setSeminar((semData as SeminarRegistration) || null);
       setDefense((defData as DefenseRegistration) || null);
+      setThesisRevision((revData as ThesisRevision) || null);
       setScores((scoreData || []) as ExamScore[]);
       setPlagiarism((plagData as PlagiarismCheck) || null);
       setGraduation((gradData as GraduationRecord) || null);
@@ -213,6 +211,7 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
       setDecrees((decreeData || []) as OfficialDecree[]);
       setDefenseExaminers((examinerData || []) as ExaminerAssignment[]);
     } else {
+      setThesisRevision(null);
       setCertificates([]);
       setDecrees([]);
       setDefenseExaminers([]);
@@ -233,8 +232,8 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'supervision_sessions', filter: `student_id=eq.${profile.id}` }, loadAll)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_schedules', filter: `student_id=eq.${profile.id}` }, loadAll)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'examiner_assignments' }, loadAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'seminar_registrations', filter: `student_id=eq.${profile.id}` }, loadAll)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'defense_registrations', filter: `student_id=eq.${profile.id}` }, loadAll)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_revisions', filter: `student_id=eq.${profile.id}` }, loadAll)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_scores' }, loadAll)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'plagiarism_checks', filter: `student_id=eq.${profile.id}` }, loadAll)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'graduation_records', filter: `student_id=eq.${profile.id}` }, loadAll)
@@ -314,22 +313,25 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
     runBootstrap();
   }, [loading, thesis, decrees, supervisorDecreeEligible, examinerDecreeEligible, profile?.id]);
 
-  const approvedChaptersCount = chapters.filter((c) => c.status === 'approved').length;
+  const approvedChaptersCount = chapters.filter((c) => isChapterConfirmed(c.status)).length;
   const pendingRevisionsCount = chapters.filter((c) => c.status === 'needs_revision').length;
   const completedSessionsCount = sessions.filter((s) => s.status === 'completed').length;
 
   const overallProgress = useMemo(() => {
     if (!thesis) return 0;
     if (graduation?.status === 'graduated') return 100;
-    if (chapters.length === 0) return thesis.status === 'approved' ? 15 : 5;
-    const chapterAvg =
-      chapters.reduce((acc, c) => acc + (c.progress_percent || 0), 0) / 5;
-    return Math.min(100, Math.round(15 + chapterAvg * 0.65 + (seminar?.status === 'completed' ? 10 : 0) + (defense?.status === 'completed' ? 10 : 0)));
-  }, [thesis, chapters, seminar, defense, graduation]);
+    const baseScore = thesis.status === 'approved' ? 10 : 5;
+    const supScore = supervisors.length > 0 ? 5 : 0;
+    const chapterScore = (approvedChaptersCount / 5) * 60;
+    const defenseDone =
+      defense?.status === 'completed' ||
+      schedules.some((s) => s.exam_type === 'defense' && s.status === 'completed') ||
+      scores.length > 0;
+    const examScore = defenseDone ? 15 : 0;
+    const plagScore = plagiarism?.status === 'approved' ? 10 : 0;
+    return Math.min(100, Math.round(baseScore + supScore + chapterScore + examScore + plagScore));
+  }, [thesis, supervisors.length, approvedChaptersCount, defense, schedules, scores.length, plagiarism, graduation]);
 
-  const upcomingSeminar = schedules.find(
-    (s) => s.exam_type === 'seminar' && ['scheduled', 'rescheduled', 'ongoing'].includes(s.status)
-  );
   const upcomingDefense = schedules.find(
     (s) => s.exam_type === 'defense' && ['scheduled', 'rescheduled', 'ongoing'].includes(s.status)
   );
@@ -364,23 +366,11 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
         ? 'completed'
         : pendingRevisionsCount > 0
           ? 'needs_revision'
-          : sessions.length > 0 || chapters.some((c) => c.status !== 'not_started')
+          : sessions.length > 0 || chapters.some((c) => c.latest_document_id)
             ? 'in_progress'
             : supervisors.length > 0
               ? 'pending'
               : 'not_started';
-
-    const semStatus: StepState = !seminar
-      ? 'not_started'
-      : seminar.status === 'completed'
-        ? 'completed'
-        : seminar.status === 'approved' || seminar.status === 'scheduled'
-          ? 'approved'
-          : seminar.status === 'rejected'
-            ? 'rejected'
-            : seminar.status === 'revision_required'
-              ? 'needs_revision'
-              : 'pending';
 
     const defRegStatus: StepState = !defense
       ? 'not_started'
@@ -402,14 +392,16 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
           ? 'pending'
           : 'not_started';
 
-    const scoreStatus: StepState =
-      scores.some((s) => s.is_finalized)
+    const scoreRevisionStatus: StepState =
+      thesisRevision?.status === 'approved' || (scores.some((s) => s.is_finalized) && !thesisRevision)
         ? 'completed'
-        : scores.length > 0
-          ? 'in_progress'
-          : defExecStatus === 'completed'
-            ? 'pending'
-            : 'not_started';
+        : thesisRevision?.status === 'needs_revision'
+          ? 'needs_revision'
+          : scores.length > 0 || thesisRevision?.status === 'submitted'
+            ? 'in_progress'
+            : defExecStatus === 'completed'
+              ? 'pending'
+              : 'not_started';
 
     const plagStatus: StepState = !plagiarism
       ? 'not_started'
@@ -436,24 +428,23 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
               : 'not_started';
 
     return [
-      { num: 1, label: 'Title Submission', status: titleStatus, pageId: 'title-submission' },
-      { num: 2, label: 'Supervisor Assignment', status: supStatus, pageId: 'guidance' },
-      { num: 3, label: 'Consultation & Guidance', status: guidStatus, pageId: 'guidance' },
-      { num: 4, label: 'Proposal Seminar', status: semStatus, pageId: 'seminar' },
-      { num: 5, label: 'Final Defense Registration', status: defRegStatus, pageId: 'defense' },
-      { num: 6, label: 'Final Defense', status: defExecStatus, pageId: 'defense' },
-      { num: 7, label: 'Final Assessment', status: scoreStatus, pageId: 'defense' },
-      { num: 8, label: 'Plagiarism Verification', status: plagStatus, pageId: 'plagiarism' },
-      { num: 9, label: 'Graduation / Yudisium', status: gradStatus, pageId: 'yudisium' },
+      { num: 1, label: 'Pengajuan Judul', status: titleStatus, pageId: 'title-submission' },
+      { num: 2, label: 'Penetapan Pembimbing', status: supStatus, pageId: 'guidance' },
+      { num: 3, label: 'Bimbingan & Bab 1–5', status: guidStatus, pageId: 'chapters' },
+      { num: 4, label: 'Pendaftaran Ujian TA', status: defRegStatus, pageId: 'defense' },
+      { num: 5, label: 'Jadwal & Ujian TA', status: defExecStatus, pageId: 'exam-schedule' },
+      { num: 6, label: 'Nilai & Revisi TA', status: scoreRevisionStatus, pageId: scores.length > 0 ? 'thesis-revisions' : 'exam-scores' },
+      { num: 7, label: 'Verifikasi Plagiasi', status: plagStatus, pageId: 'yudisium' },
+      { num: 8, label: 'Kelulusan / Yudisium', status: gradStatus, pageId: 'yudisium' },
     ];
-  }, [thesis, supervisors, approvedChaptersCount, pendingRevisionsCount, sessions, chapters, seminar, defense, upcomingDefense, schedules, scores, plagiarism, graduation]);
+  }, [thesis, supervisors, approvedChaptersCount, pendingRevisionsCount, sessions, chapters, defense, upcomingDefense, schedules, scores, thesisRevision, plagiarism, graduation]);
 
   const chapterChartData = useMemo(() => {
     const defaults = [1, 2, 3, 4, 5].map((num) => {
       const found = chapters.find((c) => c.chapter_number === num);
       return {
-        name: `Bab ${num}`,
-        progress: found?.progress_percent || 0,
+        name: `BAB ${num}`,
+        progress: found && isChapterConfirmed(found.status) ? 100 : 0,
       };
     });
     return defaults;
@@ -500,12 +491,10 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
               <div className="text-slate-600 dark:text-slate-300 tabular-nums">
                 <span className="text-slate-500 dark:text-slate-400">Deadline Terdekat: </span>
                 {upcomingDefense
-                  ? `Sidang ${formatDate(upcomingDefense.exam_date)}`
-                  : upcomingSeminar
-                    ? `Seminar ${formatDate(upcomingSeminar.exam_date)}`
-                    : activePeriod?.submission_close
-                      ? `Batas Periode ${formatDate(activePeriod.submission_close)}`
-                      : 'Tidak ada tenggat mendesak'}
+                  ? `Ujian TA ${formatDate(upcomingDefense.exam_date)}`
+                  : activePeriod?.submission_close
+                    ? `Batas Periode ${formatDate(activePeriod.submission_close)}`
+                    : 'Tidak ada tenggat mendesak'}
               </div>
             </div>
           </div>
@@ -529,21 +518,21 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
         </div>
       </div>
 
-      {/* 9-Step Progress Stepper */}
+      {/* 8-Step Progress Stepper */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-sm font-semibold">Tahapan Tugas Akhir (9 Fase)</h2>
+            <h2 className="text-sm font-semibold">Tahapan Tugas Akhir (8 Fase)</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               Status diperbarui otomatis berdasarkan proses verifikasi akademik.
             </p>
           </div>
           <span className="text-xs font-mono tabular-nums text-slate-500">
-            {steps.filter((s) => s.status === 'approved' || s.status === 'completed').length}/9 Selesai
+            {steps.filter((s) => s.status === 'approved' || s.status === 'completed').length}/8 Selesai
           </span>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-9 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-8 gap-2.5">
           {steps.map((step) => {
             const isDone = step.status === 'approved' || step.status === 'completed';
             const isError = step.status === 'rejected';
@@ -620,27 +609,25 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
 
         <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-1">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>Bab Disetujui</span>
+            <span>Bab Dikonfirmasi</span>
             <BookOpen className="w-4 h-4 text-emerald-600" />
           </div>
           <p className="text-2xl font-bold font-mono tabular-nums">{approvedChaptersCount} / 5</p>
-          <p className="text-[11px] text-slate-500">Bab 1 hingga Bab 5</p>
+          <p className="text-[11px] text-slate-500">BAB I hingga BAB V</p>
         </div>
 
         <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-1">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>Jadwal Ujian</span>
+            <span>Jadwal Ujian TA</span>
             {upcomingDefense ? <Award className="w-4 h-4 text-blue-600" /> : <Calendar className="w-4 h-4 text-blue-600" />}
           </div>
           <p className="text-sm font-semibold mt-1">
             {upcomingDefense
-              ? `Sidang: ${formatDate(upcomingDefense.exam_date)}`
-              : upcomingSeminar
-                ? `Seminar: ${formatDate(upcomingSeminar.exam_date)}`
-                : 'Belum Terjadwal'}
+              ? `Ujian TA: ${formatDate(upcomingDefense.exam_date)}`
+              : 'Belum Terjadwal'}
           </p>
           <p className="text-[11px] text-slate-500">
-            {upcomingDefense?.room_name || upcomingSeminar?.room_name || 'Menunggu penjadwalan prodi'}
+            {upcomingDefense?.room_name || 'Menunggu penjadwalan prodi'}
           </p>
         </div>
       </div>
@@ -666,9 +653,9 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
         <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
           <div className="flex items-center justify-between">
             <div>
-              <h3 className="text-sm font-semibold">Progres Penyelesaian Per Bab</h3>
+              <h3 className="text-sm font-semibold">Konfirmasi Bab Tugas Akhir (BAB I–V)</h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Persentase progres penulisan Bab 1 sampai Bab 5
+                Bab dihitung selesai (100%) setelah dikonfirmasi oleh dosen pembimbing
               </p>
             </div>
             <button

@@ -432,7 +432,7 @@ export function generateOfficialDecreePdf(input: DecreePdfInput): Blob {
   renderDiktumIntro(
     'KEDUA',
     input.decreeType === 'sk_pembimbing'
-      ? 'Dosen Pembimbing bertugas memberikan arahan substansi, metodologi, serta melakukan verifikasi progres Bab 1 sampai Bab 5 hingga mahasiswa siap mengikuti seminar dan sidang.'
+      ? 'Dosen Pembimbing bertugas memberikan arahan substansi, metodologi, serta melakukan verifikasi progres Bab 1 sampai Bab 5 hingga mahasiswa siap mengikuti Ujian Tugas Akhir.'
       : 'Dewan Penguji bertugas menyelenggarakan ujian sidang akhir, menguji penguasaan materi, memberikan catatan revisi akademik, serta menetapkan penilaian sesuai rubrik yang berlaku.'
   );
 

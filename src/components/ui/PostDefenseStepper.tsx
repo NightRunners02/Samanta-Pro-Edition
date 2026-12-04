@@ -7,6 +7,7 @@ import type {
   GraduationRecord,
   PlagiarismCheck,
   ThesisDocument,
+  ThesisRevision,
 } from '../../types/database';
 
 export type PostDefenseStepStatus =
@@ -24,6 +25,7 @@ export interface PostDefenseStepperProps {
   defenseRegistration?: DefenseRegistration | null;
   scores: ExamScore[];
   fullThesisDoc: ThesisDocument | null;
+  thesisRevision?: ThesisRevision | null;
   plagiarism: PlagiarismCheck | null;
   graduation: GraduationRecord | null;
   onNavigate?: (pageId: string) => void;
@@ -47,15 +49,21 @@ export function PostDefenseStepper({
   defenseRegistration,
   scores,
   fullThesisDoc,
+  thesisRevision,
   plagiarism,
   graduation,
   onNavigate,
 }: PostDefenseStepperProps) {
   const defenseDone = isDefenseCompleted(defenseSchedule, defenseRegistration, scores);
   const scoresFinalized = scores.some((s) => s.is_finalized) || scores.length > 0;
-  const revisionApproved =
-    fullThesisDoc?.status === 'approved' ||
-    (scoresFinalized && fullThesisDoc?.status !== 'revision_required' && fullThesisDoc?.status !== 'rejected');
+  const revisionNeedsAction =
+    thesisRevision?.status === 'needs_revision' ||
+    fullThesisDoc?.status === 'revision_required' ||
+    fullThesisDoc?.status === 'rejected';
+  const revisionApproved = thesisRevision
+    ? thesisRevision.status === 'approved'
+    : fullThesisDoc?.status === 'approved' ||
+      (scoresFinalized && fullThesisDoc?.status !== 'revision_required' && fullThesisDoc?.status !== 'rejected');
 
   const step1Status: PostDefenseStepStatus = defenseDone
     ? 'completed'
@@ -65,7 +73,7 @@ export function PostDefenseStepper({
 
   const step2Status: PostDefenseStepStatus = !defenseDone
     ? 'locked'
-    : fullThesisDoc?.status === 'revision_required' || fullThesisDoc?.status === 'rejected'
+    : revisionNeedsAction
       ? 'needs_revision'
       : scoresFinalized && revisionApproved
         ? 'completed'
@@ -115,29 +123,29 @@ export function PostDefenseStepper({
   }> = [
     {
       num: '01',
-      title: 'Sidang Akhir Berakhir',
+      title: 'Ujian TA Berakhir',
       caption: defenseDone
-        ? 'Sidang selesai dilaksanakan'
+        ? 'Ujian selesai dilaksanakan'
         : defenseSchedule
-          ? 'Menunggu sidang selesai'
+          ? 'Menunggu ujian selesai'
           : 'Belum terjadwal',
       status: step1Status,
-      pageId: 'defense',
+      pageId: 'exam-schedule',
       isCurrent: false,
     },
     {
       num: '02',
-      title: 'Nilai & Revisi Final',
+      title: 'Nilai & Revisi TA',
       caption:
         step2Status === 'completed'
-          ? 'Nilai & naskah final siap'
+          ? 'Nilai & revisi disetujui'
           : step2Status === 'needs_revision'
-            ? 'Perbaiki revisi naskah'
+            ? 'Unggah perbaikan revisi'
             : defenseDone
-              ? 'Menunggu finalisasi nilai'
-              : 'Menunggu sidang selesai',
+              ? 'Pantau nilai & revisi'
+              : 'Menunggu ujian selesai',
       status: step2Status,
-      pageId: step2Status === 'needs_revision' ? 'documents' : 'defense',
+      pageId: step2Status === 'needs_revision' || thesisRevision ? 'thesis-revisions' : 'exam-scores',
       isCurrent: false,
     },
     {

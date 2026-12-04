@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Edit3, Eye, Loader2, Power, UserPlus } from 'lucide-react';
+import { AdminResetPasswordPanel } from '../../components/admin/AdminResetPasswordPanel';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Drawer, Modal } from '../../components/ui/Modal';
 import { StatusBadge } from '../../components/ui/StatusBadge';
@@ -527,6 +528,14 @@ export function LecturerManagementPage() {
             </button>
           </div>
         </form>
+        {editing && profile?.role_code === 'super_admin' && (
+          <AdminResetPasswordPanel
+            targetUserId={editing.id}
+            targetName={editing.full_name}
+            targetIdentifier={editing.nim_nip}
+            roleLabel="Dosen"
+          />
+        )}
       </Modal>
 
       <Drawer

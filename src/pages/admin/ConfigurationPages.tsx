@@ -1319,9 +1319,8 @@ export function RequirementsManagementPage() {
                 onChange={(e) => setStage(e.target.value as SubmissionRequirement['stage'])}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               >
-                <option value="title_submission">Title Submission</option>
-                <option value="seminar_proposal">Seminar Proposal</option>
-                <option value="defense_registration">Defense Registration</option>
+                <option value="title_submission">Pengajuan Judul</option>
+                <option value="defense_registration">Pendaftaran Ujian TA</option>
                 <option value="yudisium">Yudisium</option>
               </select>
             </div>
