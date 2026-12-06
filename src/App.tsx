@@ -70,11 +70,14 @@ import { Loader2 } from 'lucide-react';
 function extractVerificationCodeFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
-  const queryCode = params.get('verify_cert') || params.get('verify');
+  const queryCode =
+    params.get('verify_doc') || params.get('verify_cert') || params.get('verify');
   if (queryCode && queryCode.trim()) {
     return queryCode.trim();
   }
-  const match = window.location.pathname.match(/^\/(?:verify|verify-certificate)\/([^/?#]+)/i);
+  const match = window.location.pathname.match(
+    /^\/(?:verify|verify-document|verify-certificate)\/([^/?#]+)/i
+  );
   if (match?.[1]) {
     return decodeURIComponent(match[1]);
   }
@@ -113,9 +116,10 @@ function TAFlowRouter() {
         initialCode={verifyCode}
         onExit={() => {
           const url = new URL(window.location.href);
+          url.searchParams.delete('verify_doc');
           url.searchParams.delete('verify_cert');
           url.searchParams.delete('verify');
-          if (/^\/(?:verify|verify-certificate)/i.test(url.pathname)) {
+          if (/^\/(?:verify|verify-document|verify-certificate)/i.test(url.pathname)) {
             url.pathname = '/';
           }
           window.history.replaceState({}, '', url.toString());

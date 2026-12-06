@@ -94,6 +94,7 @@ export interface Department {
   code: string;
   name: string;
   dean_name: string | null;
+  dean_nip?: string | null;
   is_active: boolean;
   created_at: string;
 }
@@ -643,6 +644,7 @@ export interface OfficialDecreeSnapshot {
   period_name: string;
   academic_year: string;
   faculty_code?: string;
+  program_code?: string;
   program_degree?: string;
   supervisors?: DecreePersonSnapshot[];
   examiners?: DecreePersonSnapshot[];
@@ -674,6 +676,7 @@ export interface OfficialDecree {
   file_path: string;
   file_name: string;
   file_size: number;
+  verification_code?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -765,4 +768,53 @@ export interface CertificateVerificationResult {
   faculty_name: string;
 }
 
+export interface DocumentVerificationRecord {
+  id: string;
+  document_category: 'academic_report' | 'sk_pembimbing' | 'sk_penguji' | 'certificate' | string;
+  document_number: string;
+  verification_code: string;
+  document_type: string;
+  report_type: string | null;
+  document_title: string;
+  institution_name: string;
+  faculty_name: string | null;
+  faculty_code: string | null;
+  program_name: string | null;
+  program_code: string | null;
+  stamp_unit: string | null;
+  signer_id: string | null;
+  signer_name: string;
+  signer_title: string;
+  signer_nip: string | null;
+  issued_date: string;
+  issued_by: string | null;
+  authenticity_status: 'valid' | 'superseded' | 'revoked';
+  revoked_at: string | null;
+  revocation_reason: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
 
+export interface OfficialDocumentVerificationResult {
+  document_category: string;
+  document_number: string;
+  document_type: string;
+  document_title: string;
+  signer_name: string;
+  signer_title: string;
+  signer_nip: string | null;
+  issued_date: string;
+  authenticity_status: 'valid' | 'superseded' | 'revoked';
+  status_detail: string;
+  verification_code: string;
+  version_number: number;
+  institution_name: string;
+  faculty_name: string;
+  program_name: string;
+  subject_name: string | null;
+  subject_nim: string | null;
+  extra_info: string | null;
+  revoked_at: string | null;
+  revocation_reason: string | null;
+}

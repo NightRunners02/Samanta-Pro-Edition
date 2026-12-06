@@ -3,6 +3,11 @@ import type {
   DecreeType,
   OfficialDecreeSnapshot,
 } from '../types/database';
+import {
+  buildDocumentVerificationUrl,
+  drawQrDigitalSignatureAuth,
+  generateQrDataUrl,
+} from './pdfDigitalAuth';
 
 export interface DecreePdfInput {
   decreeType: DecreeType;
@@ -13,11 +18,14 @@ export interface DecreePdfInput {
   issuerNip?: string | null;
   institutionName: string;
   facultyName: string;
+  facultyCode?: string | null;
   programName: string;
+  programCode?: string | null;
   contactEmail?: string | null;
   versionNumber: number;
   snapshot: OfficialDecreeSnapshot;
   verificationCode: string;
+  verificationUrl?: string;
 }
 
 const INDONESIAN_MONTHS = [
@@ -78,59 +86,11 @@ function drawAcademicEmblem(doc: jsPDF, cx: number, cy: number, code: string) {
   doc.text((code || 'AKAD').slice(0, 8).toUpperCase(), cx, cy + 5.7, { align: 'center' });
 }
 
-function drawOfficialStamp(
-  doc: jsPDF,
-  cx: number,
-  cy: number,
-  facultyCode: string,
-  institutionShort: string
-) {
-  doc.saveGraphicsState();
-  // Soft deep indigo official ink tone
-  doc.setDrawColor(30, 58, 138);
-  doc.setTextColor(30, 58, 138);
-  doc.setLineWidth(0.55);
-  doc.circle(cx, cy, 12.5, 'S');
+export async function generateOfficialDecreePdf(input: DecreePdfInput): Promise<Blob> {
+  const verificationUrl =
+    input.verificationUrl || buildDocumentVerificationUrl(input.verificationCode);
+  const qrDataUrl = await generateQrDataUrl(verificationUrl);
 
-  doc.setLineWidth(0.25);
-  doc.circle(cx, cy, 11.4, 'S');
-  doc.circle(cx, cy, 7.6, 'S');
-
-  doc.setFont('times', 'bold');
-  doc.setFontSize(5.2);
-  doc.text(institutionShort.slice(0, 18).toUpperCase(), cx, cy - 8.7, { align: 'center' });
-  doc.text('RESMI TERVERIFIKASI', cx, cy + 9.8, { align: 'center' });
-
-  doc.setFontSize(6.8);
-  doc.text((facultyCode || 'FAKULTAS').slice(0, 10).toUpperCase(), cx, cy - 0.4, { align: 'center' });
-  doc.setFont('times', 'normal');
-  doc.setFontSize(4.8);
-  doc.text('AKADEMIK TA', cx, cy + 2.8, { align: 'center' });
-  doc.restoreGraphicsState();
-}
-
-function drawSignatureStroke(doc: jsPDF, x: number, y: number) {
-  doc.saveGraphicsState();
-  doc.setDrawColor(15, 23, 42);
-  doc.setLineWidth(0.45);
-  // Crisp formal calligraphic flourish
-  doc.lines(
-    [
-      [5, -4],
-      [4, 5],
-      [6, -6],
-      [5, 4],
-      [9, -2],
-      [-18, 3],
-      [24, -1],
-    ],
-    x,
-    y
-  );
-  doc.restoreGraphicsState();
-}
-
-export function generateOfficialDecreePdf(input: DecreePdfInput): Blob {
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
@@ -155,7 +115,8 @@ export function generateOfficialDecreePdf(input: DecreePdfInput): Blob {
   // ========================================================================
   // 1. KOP SURAT RESMI (UNIVERSITY & FACULTY LETTERHEAD)
   // ========================================================================
-  const facultyCode = input.snapshot.faculty_code || 'FAK';
+  const facultyCode = input.facultyCode || input.snapshot.faculty_code || 'FAK';
+  const programCode = input.programCode || input.snapshot.program_code || null;
   drawAcademicEmblem(doc, marginLeft + 11, 24.5, facultyCode);
 
   const kopCenterX = marginLeft + 24 + (contentWidth - 24) / 2;
@@ -385,7 +346,6 @@ export function generateOfficialDecreePdf(input: DecreePdfInput): Blob {
   const colNoW = 10;
   const colRoleW = 40;
   const colNameW = 72;
-  const colNipW = contentWidth - colNoW - colRoleW - colNameW;
 
   y = ensureSpace(y, 18 + personnel.length * 8);
   // Table Header
@@ -442,51 +402,76 @@ export function generateOfficialDecreePdf(input: DecreePdfInput): Blob {
   );
 
   // ========================================================================
-  // 5. TANGGAL PENERBITAN, IDENTITAS PEJABAT, TANDA TANGAN & STEMPEL RESMI
+  // 5. TANGGAL PENERBITAN, TANDA TANGAN QR DIGITAL & STEMPEL RESMI FAKULTAS
   // ========================================================================
-  y = ensureSpace(y, 52);
+  y = ensureSpace(y, 58);
   y += 4;
-  const sigX = marginLeft + 92;
+
+  // Left verification summary card matching Decree authority
+  const infoCardW = 74;
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(marginLeft, y + 2, infoCardW, 38, 1.5, 1.5, 'FD');
+
+  doc.setFont('times', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(30, 58, 138);
+  doc.text('OTENTIKASI DOKUMEN DIGITAL', marginLeft + 3.5, y + 7.5);
+
   doc.setFont('times', 'normal');
-  doc.setFontSize(9.8);
+  doc.setFontSize(7.6);
+  doc.setTextColor(51, 65, 85);
+  doc.text(`No. Surat : ${input.letterNumber}`, marginLeft + 3.5, y + 13, { maxWidth: infoCardW - 7 });
+  doc.text(`Kode QR  : ${input.verificationCode}`, marginLeft + 3.5, y + 18, { maxWidth: infoCardW - 7 });
+  doc.text(`Versi SK  : v${input.versionNumber}`, marginLeft + 3.5, y + 22.8, { maxWidth: infoCardW - 7 });
+  doc.setFont('times', 'italic');
+  doc.setFontSize(7.2);
+  doc.setTextColor(100, 116, 139);
+  doc.text(
+    'Surat Keputusan ini ditandatangani secara elektronik dengan QR Code terverifikasi dan stempel resmi Fakultas.',
+    marginLeft + 3.5,
+    y + 28.5,
+    { maxWidth: infoCardW - 7, lineHeightFactor: 1.25 }
+  );
+
+  // Right official signature & QR + Faculty Stamp block
+  const sigX = marginLeft + 84;
+  doc.setFont('times', 'normal');
+  doc.setFontSize(9.5);
+  doc.setTextColor(15, 23, 42);
   doc.text('Ditetapkan di', sigX, y);
-  doc.text(':', sigX + 24, y);
-  doc.text(input.institutionName, sigX + 27, y, { maxWidth: 45 });
+  doc.text(':', sigX + 23, y);
+  doc.text(input.institutionName, sigX + 26, y, { maxWidth: 54 });
 
   y += 4.8;
   doc.text('Pada tanggal', sigX, y);
-  doc.text(':', sigX + 24, y);
-  doc.text(formatIndonesianLongDate(input.issuedDate), sigX + 27, y);
+  doc.text(':', sigX + 23, y);
+  doc.text(formatIndonesianLongDate(input.issuedDate), sigX + 26, y);
 
-  y += 5.8;
+  y += 5.5;
   doc.setFont('times', 'bold');
-  const issuerTitleLines = doc.splitTextToSize(input.issuerTitle, 72);
+  const issuerTitleLines = doc.splitTextToSize(input.issuerTitle, 80);
   doc.text(issuerTitleLines, sigX, y);
-  y += issuerTitleLines.length * 4.5;
+  y += issuerTitleLines.length * 4.4 + 2.2;
 
-  // Stamp overlapping left of signature area + signature flourish
-  const stampCenterX = sigX + 4;
-  const stampCenterY = y + 11;
-  drawOfficialStamp(doc, stampCenterX, stampCenterY, facultyCode, input.institutionName);
-  drawSignatureStroke(doc, sigX + 18, y + 12);
-
-  y += 22.5;
-  doc.setFont('times', 'bold');
-  doc.setFontSize(10);
-  doc.setTextColor(15, 23, 42);
-  doc.text(input.issuerName, sigX, y);
-  const nameW = Math.min(70, doc.getTextWidth(input.issuerName));
-  doc.setLineWidth(0.35);
-  doc.line(sigX, y + 1, sigX + nameW, y + 1);
-
-  y += 4.8;
-  doc.setFont('times', 'normal');
-  doc.setFontSize(9);
-  doc.text(
-    input.issuerNip ? `NIP/NIDN. ${input.issuerNip}` : 'Pejabat Penerbit Akademik Terdaftar',
-    sigX,
-    y
-  );
+  drawQrDigitalSignatureAuth(doc, {
+    x: sigX,
+    y,
+    qrDataUrl,
+    verificationCode: input.verificationCode,
+    documentNumber: input.letterNumber,
+    signerName: input.issuerName,
+    signerTitle: input.issuerTitle,
+    signerNip: input.issuerNip,
+    fallbackNipLabel: 'Pejabat Akademik Berwenang',
+    institutionName: input.institutionName,
+    facultyName: input.facultyName,
+    facultyCode,
+    programName: input.programName,
+    programCode,
+    maxTextWidth: 80,
+  });
 
   // ========================================================================
   // 6. OFFICIAL DIGITAL FOOTER ON ALL PAGES

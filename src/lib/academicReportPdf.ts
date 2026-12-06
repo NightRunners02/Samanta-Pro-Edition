@@ -1,6 +1,12 @@
 import { jsPDF } from 'jspdf';
 import autoTable, { type CellHookData } from 'jspdf-autotable';
 import { formatIndonesianLongDate } from './decreePdf';
+import {
+  buildDocumentVerificationUrl,
+  drawQrDigitalSignatureAuth,
+  generateQrDataUrl,
+  resolveStampLabelSet,
+} from './pdfDigitalAuth';
 
 export type ReportType =
   | 'submissions'
@@ -40,7 +46,9 @@ export interface AcademicReportPdfPayload {
   reportSubtitle: string;
   institutionName: string;
   facultyName: string;
+  facultyCode?: string | null;
   programName: string;
+  programCode?: string | null;
   periodLabel: string;
   dateRangeLabel: string;
   generatedBy: string;
@@ -50,6 +58,10 @@ export interface AcademicReportPdfPayload {
   signerTitle: string;
   signerNip?: string | null;
   contactEmail?: string | null;
+  documentNumber?: string;
+  verificationCode?: string;
+  verificationUrl?: string;
+  issuedDate?: string;
   rows: Array<Record<string, string | number>>;
   stats: ReportSummaryStat[];
 }
@@ -207,7 +219,7 @@ const REPORT_LAYOUTS: Record<ReportType, ReportLayoutConfig> = {
   },
 };
 
-function drawReportCrest(doc: jsPDF, cx: number, cy: number) {
+function drawReportCrest(doc: jsPDF, cx: number, cy: number, unitCode = 'TA FLOW') {
   doc.setDrawColor(15, 23, 42);
   doc.setFillColor(248, 250, 252);
   doc.setLineWidth(0.7);
@@ -231,9 +243,9 @@ function drawReportCrest(doc: jsPDF, cx: number, cy: number) {
   doc.line(cx + 2.6, cy - 0.1, cx, cy + 0.5);
 
   doc.setFont('times', 'bold');
-  doc.setFontSize(5);
+  doc.setFontSize(4.6);
   doc.setTextColor(15, 23, 42);
-  doc.text('TA FLOW', cx, cy + 5.1, { align: 'center' });
+  doc.text((unitCode || 'TA FLOW').slice(0, 9).toUpperCase(), cx, cy + 5.1, { align: 'center' });
 }
 
 function getAccentRgb(accent?: ReportSummaryStat['accent']): [number, number, number] {
@@ -290,9 +302,30 @@ function getStatusTextColor(value: string): [number, number, number] | null {
   return null;
 }
 
-export function generateAcademicReportPdf(payload: AcademicReportPdfPayload): Blob {
+export async function generateAcademicReportPdf(
+  payload: AcademicReportPdfPayload
+): Promise<Blob> {
   const config = REPORT_LAYOUTS[payload.reportType];
   const isLandscape = config.orientation === 'landscape';
+
+  const issuedDate = payload.issuedDate || new Date().toISOString().slice(0, 10);
+  const documentNumber =
+    payload.documentNumber?.trim() ||
+    `LAP/AKAD/${payload.reportType.toUpperCase().slice(0, 4)}/${issuedDate.replace(/-/g, '')}`;
+  const verificationCode =
+    payload.verificationCode?.trim() ||
+    `TFR-${payload.reportType.toUpperCase().slice(0, 4)}-${issuedDate.replace(/-/g, '')}`;
+  const verificationUrl =
+    payload.verificationUrl?.trim() || buildDocumentVerificationUrl(verificationCode);
+  const qrDataUrl = await generateQrDataUrl(verificationUrl);
+
+  const stampLabels = resolveStampLabelSet({
+    institutionName: payload.institutionName,
+    facultyName: payload.facultyName,
+    facultyCode: payload.facultyCode,
+    programName: payload.programName,
+    programCode: payload.programCode,
+  });
 
   const doc = new jsPDF({
     orientation: config.orientation,
@@ -311,7 +344,7 @@ export function generateAcademicReportPdf(payload: AcademicReportPdfPayload): Bl
   // ========================================================================
   // 1. KOP DOKUMEN RESMI
   // ========================================================================
-  drawReportCrest(doc, marginX + 10.5, marginTop + 9.5);
+  drawReportCrest(doc, marginX + 10.5, marginTop + 9.5, stampLabels.centerCode);
 
   const headerTextCenterX = marginX + 22 + (contentWidth - 22) / 2;
   doc.setTextColor(15, 23, 42);
@@ -354,9 +387,9 @@ export function generateAcademicReportPdf(payload: AcademicReportPdfPayload): Bl
   doc.line(marginX, y + 1.2, pageWidth - marginX, y + 1.2);
 
   // ========================================================================
-  // 2. JUDUL LAPORAN & METADATA PERIODE / FILTER
+  // 2. JUDUL LAPORAN & METADATA PERIODE / NOMOR DOKUMEN
   // ========================================================================
-  y += 7;
+  y += 6.8;
   doc.setTextColor(15, 23, 42);
   doc.setFont('times', 'bold');
   doc.setFontSize(12.5);
@@ -374,9 +407,9 @@ export function generateAcademicReportPdf(payload: AcademicReportPdfPayload): Bl
     maxWidth: contentWidth,
   });
 
-  // Metadata Box
-  y += 4.5;
-  const metaHeight = 14;
+  // Metadata Box (3 rows with Document Number & Verification Code)
+  y += 4.2;
+  const metaHeight = 18.2;
   doc.setFillColor(248, 250, 252);
   doc.setDrawColor(203, 213, 225);
   doc.setLineWidth(0.3);
@@ -384,32 +417,41 @@ export function generateAcademicReportPdf(payload: AcademicReportPdfPayload): Bl
 
   const colMid = marginX + contentWidth * 0.52;
   doc.setFont('times', 'bold');
-  doc.setFontSize(8.2);
+  doc.setFontSize(8.0);
   doc.setTextColor(51, 65, 85);
-  doc.text('Periode Akademik', marginX + 3.5, y + 5.2);
-  doc.text('Rentang Tanggal', marginX + 3.5, y + 10.4);
-  doc.text('Program Studi', colMid, y + 5.2);
-  doc.text('Tanggal Pembuatan', colMid, y + 10.4);
+  doc.text('Periode Akademik', marginX + 3.5, y + 4.9);
+  doc.text('Rentang Tanggal', marginX + 3.5, y + 9.9);
+  doc.text('Dibuat Oleh', marginX + 3.5, y + 14.9);
+
+  doc.text('Program Studi', colMid, y + 4.9);
+  doc.text('Nomor Dokumen', colMid, y + 9.9);
+  doc.text('Kode Verifikasi', colMid, y + 14.9);
 
   doc.setFont('times', 'normal');
   doc.setTextColor(15, 23, 42);
-  doc.text(`: ${payload.periodLabel}`, marginX + 33, y + 5.2, {
-    maxWidth: contentWidth * 0.5 - 36,
+  doc.text(`: ${payload.periodLabel}`, marginX + 32, y + 4.9, {
+    maxWidth: contentWidth * 0.5 - 35,
   });
-  doc.text(`: ${payload.dateRangeLabel}`, marginX + 33, y + 10.4, {
-    maxWidth: contentWidth * 0.5 - 36,
+  doc.text(`: ${payload.dateRangeLabel}`, marginX + 32, y + 9.9, {
+    maxWidth: contentWidth * 0.5 - 35,
   });
-  doc.text(`: ${payload.programName}`, colMid + 29, y + 5.2, {
-    maxWidth: contentWidth * 0.46 - 30,
+  doc.text(`: ${payload.generatedAt} (${payload.generatedBy})`, marginX + 32, y + 14.9, {
+    maxWidth: contentWidth * 0.5 - 35,
   });
-  doc.text(
-    `: ${payload.generatedAt} (${payload.generatedBy})`,
-    colMid + 29,
-    y + 10.4,
-    { maxWidth: contentWidth * 0.46 - 30 }
-  );
 
-  y += metaHeight + 4.5;
+  doc.text(`: ${payload.programName}`, colMid + 28, y + 4.9, {
+    maxWidth: contentWidth * 0.46 - 29,
+  });
+  doc.setFont('courier', 'bold');
+  doc.setFontSize(7.6);
+  doc.text(`: ${documentNumber}`, colMid + 28, y + 9.9, {
+    maxWidth: contentWidth * 0.46 - 29,
+  });
+  doc.text(`: ${verificationCode}`, colMid + 28, y + 14.9, {
+    maxWidth: contentWidth * 0.46 - 29,
+  });
+
+  y += metaHeight + 4.2;
 
   // ========================================================================
   // 3. RINGKASAN STATISTIK (KPI CARDS)
@@ -574,42 +616,91 @@ export function generateAcademicReportPdf(payload: AcademicReportPdfPayload): Bl
   });
 
   // ========================================================================
-  // 5. AREA TANDA TANGAN PEJABAT (ON FINAL PAGE OR NEW PAGE IF NEEDED)
+  // 5. AREA OTENTIKASI QR DIGITAL, STEMPEL RESMI & TANDA TANGAN PEJABAT
   // ========================================================================
   const lastTableY =
     (doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 20;
-  let sigY = lastTableY + 9;
-  const requiredSigHeight = 38;
+  let sigY = lastTableY + 8;
+  const requiredSigHeight = 52;
 
   if (sigY + requiredSigHeight > pageHeight - marginBottom) {
     doc.addPage();
-    sigY = 24;
+    sigY = 22;
   }
 
-  const sigX = pageWidth - marginX - 68;
-  doc.setFont('times', 'normal');
-  doc.setFontSize(9);
-  doc.setTextColor(15, 23, 42);
-  doc.text(`Diterbitkan di Kampus Akademik, ${formatIndonesianLongDate(new Date().toISOString())}`, sigX, sigY);
-  doc.text('Mengetahui,', sigX, sigY + 4.8);
-  doc.setFont('times', 'bold');
-  doc.text(payload.signerTitle, sigX, sigY + 9.4, { maxWidth: 66 });
-
-  doc.setFont('times', 'bold');
-  doc.text(payload.signerName, sigX, sigY + 27.5, { maxWidth: 66 });
-  const nameLineW = Math.min(64, doc.getTextWidth(payload.signerName));
-  doc.setDrawColor(15, 23, 42);
+  // Left Verification Metadata Card
+  const leftCardW = isLandscape ? 124 : 86;
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(203, 213, 225);
   doc.setLineWidth(0.3);
-  doc.line(sigX, sigY + 28.5, sigX + nameLineW, sigY + 28.5);
+  doc.roundedRect(marginX, sigY + 1, leftCardW, 39, 1.5, 1.5, 'FD');
+
+  doc.setFont('times', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(30, 58, 138);
+  doc.text('VERIFIKASI & KEASLIAN DOKUMEN', marginX + 3.5, sigY + 6.2);
 
   doc.setFont('times', 'normal');
-  doc.setFontSize(8.2);
-  doc.setTextColor(71, 85, 105);
+  doc.setFontSize(7.5);
+  doc.setTextColor(51, 65, 85);
+  doc.text(`Nomor Dokumen : ${documentNumber}`, marginX + 3.5, sigY + 11.4, {
+    maxWidth: leftCardW - 7,
+  });
+  doc.text(`Kode Verifikasi : ${verificationCode}`, marginX + 3.5, sigY + 16.0, {
+    maxWidth: leftCardW - 7,
+  });
+  doc.text(`Unit Stempel    : ${stampLabels.stampUnitLabel}`, marginX + 3.5, sigY + 20.6, {
+    maxWidth: leftCardW - 7,
+  });
+  doc.text(`Dicetak Oleh    : ${payload.generatedBy} (${payload.generatedByRole})`, marginX + 3.5, sigY + 25.2, {
+    maxWidth: leftCardW - 7,
+  });
+
+  doc.setFont('times', 'italic');
+  doc.setFontSize(7.0);
+  doc.setTextColor(100, 116, 139);
   doc.text(
-    payload.signerNip ? `NIP/ID. ${payload.signerNip}` : `Peran: ${payload.generatedByRole}`,
-    sigX,
-    sigY + 32.8
+    'Pindai QR Code di samping atau masukkan kode verifikasi pada portal resmi TA FLOW untuk memeriksa keaslian dokumen.',
+    marginX + 3.5,
+    sigY + 30.8,
+    { maxWidth: leftCardW - 7, lineHeightFactor: 1.25 }
   );
+
+  // Right Official Signature + QR Digital Signature + Official Faculty/Prodi Stamp
+  const sigBlockW = 82;
+  const sigX = pageWidth - marginX - sigBlockW;
+  doc.setFont('times', 'normal');
+  doc.setFontSize(8.8);
+  doc.setTextColor(15, 23, 42);
+  doc.text(
+    `Diterbitkan di ${payload.institutionName}, ${formatIndonesianLongDate(issuedDate)}`,
+    sigX,
+    sigY,
+    { maxWidth: sigBlockW }
+  );
+  doc.text('Mengetahui,', sigX, sigY + 4.4);
+  doc.setFont('times', 'bold');
+  const signerTitleLines = doc.splitTextToSize(payload.signerTitle, sigBlockW);
+  doc.text(signerTitleLines, sigX, sigY + 8.8);
+  const afterTitleY = sigY + 8.8 + signerTitleLines.length * 4.0 + 1.8;
+
+  drawQrDigitalSignatureAuth(doc, {
+    x: sigX,
+    y: afterTitleY,
+    qrDataUrl,
+    verificationCode,
+    documentNumber,
+    signerName: payload.signerName,
+    signerTitle: payload.signerTitle,
+    signerNip: payload.signerNip,
+    fallbackNipLabel: 'Pejabat Akademik Berwenang',
+    institutionName: payload.institutionName,
+    facultyName: payload.facultyName,
+    facultyCode: payload.facultyCode,
+    programName: payload.programName,
+    programCode: payload.programCode,
+    maxTextWidth: sigBlockW,
+  });
 
   // ========================================================================
   // 6. FOOTER IDENTITAS TA FLOW & NOMOR HALAMAN DI SEMUA HALAMAN
@@ -623,10 +714,10 @@ export function generateAcademicReportPdf(payload: AcademicReportPdfPayload): Bl
     doc.line(marginX, footerLineY, pageWidth - marginX, footerLineY);
 
     doc.setFont('times', 'italic');
-    doc.setFontSize(7.8);
+    doc.setFontSize(7.6);
     doc.setTextColor(100, 116, 139);
     doc.text(
-      `TA FLOW · Laporan Akademik Terintegrasi (${payload.institutionName})`,
+      `TA FLOW · ${payload.institutionName} · No. ${documentNumber} · Kode Verifikasi: ${verificationCode}`,
       marginX,
       pageHeight - 8.2
     );

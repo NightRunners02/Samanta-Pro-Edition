@@ -1,4 +1,5 @@
 import { generateOfficialDecreePdf } from './decreePdf';
+import { buildDocumentVerificationUrl } from './pdfDigitalAuth';
 import { logActivity, sendNotification, supabase } from './supabase';
 import { sanitizeReadableFileName } from './utils';
 import type {
@@ -216,6 +217,7 @@ export interface DecreeDraftResult {
   assignmentHash: string;
   snapshot: OfficialDecreeSnapshot;
   fileName: string;
+  verificationCode: string;
 }
 
 export async function prepareOfficialDecreeDraft(
@@ -300,6 +302,7 @@ export async function prepareOfficialDecreeDraft(
     period_name: period?.name || 'Periode Akademik Berjalan',
     academic_year: period?.academic_year || String(new Date().getFullYear()),
     faculty_code: department?.code || 'FT',
+    program_code: program?.code || undefined,
     program_degree: program?.degree_level || 'S1',
   };
 
@@ -418,30 +421,65 @@ export async function prepareOfficialDecreeDraft(
     actorProfile = (ap as Profile | null) || null;
   }
 
+  const deanName = department?.dean_name?.trim() || null;
+  const deanNip = department?.dean_nip?.trim() || null;
+  const actorAcademicName = actorProfile ? formatLecturerAcademicName(actorProfile) : null;
+  const certSigName = settings?.certificate_config?.signatory_name?.trim() || null;
+  const certSigNip = settings?.certificate_config?.signatory_nip?.trim() || null;
+
   const issuerName =
     customIssuerName?.trim() ||
-    department?.dean_name ||
-    (actorProfile ? formatLecturerAcademicName(actorProfile) : 'Dekan Fakultas');
-  const issuerTitle = customIssuerTitle?.trim() || `Dekan ${facultyName}`;
-  const issuerNip = customIssuerNip !== undefined ? customIssuerNip : actorProfile?.nim_nip || null;
+    deanName ||
+    actorAcademicName ||
+    `Dekan ${facultyName}`;
+
+  const issuerTitle =
+    customIssuerTitle?.trim() ||
+    (customIssuerName?.trim() || deanName
+      ? `Dekan ${facultyName}`
+      : actorProfile?.position?.trim() || `Pejabat Akademik ${facultyName}`);
+
+  let resolvedIssuerNip: string | null = null;
+  if (customIssuerNip !== undefined) {
+    resolvedIssuerNip = customIssuerNip ? customIssuerNip.trim() : null;
+  } else if (deanName && issuerName.trim() === deanName) {
+    resolvedIssuerNip =
+      deanNip ||
+      (certSigName === deanName ? certSigNip : null) ||
+      (actorProfile &&
+      (actorProfile.full_name.trim() === deanName || actorAcademicName === deanName)
+        ? actorProfile.nim_nip
+        : null);
+  } else if (
+    actorProfile &&
+    (issuerName.trim() === actorAcademicName || issuerName.trim() === actorProfile.full_name.trim())
+  ) {
+    resolvedIssuerNip = actorProfile.nim_nip || null;
+  } else if (certSigName && issuerName.trim() === certSigName) {
+    resolvedIssuerNip = certSigNip;
+  }
 
   const seqSuffix = letterNumber.split('/')[3] || thesis.id.slice(0, 4).toUpperCase();
-  const verificationCode = `${thesis.id.slice(0, 4)}-${decreeType === 'sk_pembimbing' ? 'PB' : 'PG'}-${seqSuffix}`.toUpperCase();
+  const verificationCode = `${thesis.id.slice(0, 4)}-${decreeType === 'sk_pembimbing' ? 'PB' : 'PG'}-V${nextVersion}-${seqSuffix}`.toUpperCase();
+  const verificationUrl = buildDocumentVerificationUrl(verificationCode);
 
-  const pdfBlob = generateOfficialDecreePdf({
+  const pdfBlob = await generateOfficialDecreePdf({
     decreeType,
     letterNumber,
     issuedDate,
     issuerName,
     issuerTitle,
-    issuerNip,
+    issuerNip: resolvedIssuerNip,
     institutionName,
     facultyName,
+    facultyCode: department?.code || null,
     programName,
+    programCode: program?.code || null,
     contactEmail: settings?.email_config?.sender_email || null,
     versionNumber: nextVersion,
     snapshot,
     verificationCode,
+    verificationUrl,
   });
 
   const labelPrefix = decreeType === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji';
@@ -455,7 +493,7 @@ export async function prepareOfficialDecreeDraft(
       issuedDate,
       issuerName,
       issuerTitle,
-      issuerNip,
+      issuerNip: resolvedIssuerNip,
       institutionName,
       facultyName,
       programName,
@@ -465,6 +503,7 @@ export async function prepareOfficialDecreeDraft(
       assignmentHash,
       snapshot,
       fileName,
+      verificationCode,
     },
     existingLatest,
     error: null,
@@ -523,6 +562,7 @@ export async function issueOfficialDecree(
       p_file_path: filePath,
       p_file_name: draft.fileName,
       p_file_size: pdfFile.size,
+      p_verification_code: draft.verificationCode,
     });
 
     if (rpcErr) {
@@ -573,6 +613,7 @@ export async function issueOfficialDecree(
             file_path: filePath,
             file_name: draft.fileName,
             file_size: pdfFile.size,
+            verification_code: draft.verificationCode,
           })
           .select('*')
           .single();

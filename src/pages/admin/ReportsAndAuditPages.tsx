@@ -31,9 +31,16 @@ import {
   processImageFileToIconDataUrl,
 } from '../../lib/appIcons';
 import { formatLecturerAcademicName } from '../../lib/decreeService';
+import { buildDocumentVerificationUrl, resolveStampLabelSet } from '../../lib/pdfDigitalAuth';
 import { logActivity, supabase } from '../../lib/supabase';
 import { exportToCsv, formatDate, formatDateTime, formatRoleLabel } from '../../lib/utils';
-import type { AcademicPeriod, ActivityLog, Program, SystemSettings } from '../../types/database';
+import type {
+  AcademicPeriod,
+  ActivityLog,
+  DocumentVerificationRecord,
+  Program,
+  SystemSettings,
+} from '../../types/database';
 
 function stripInternalFields(rows: Array<Record<string, string | number>>) {
   return rows.map((row) => {
@@ -78,6 +85,12 @@ export function ReportsPage() {
   const [previewFilename, setPreviewFilename] = useState('taflow_laporan.pdf');
   const printIframeRef = useRef<HTMLIFrameElement | null>(null);
   const [printBlobUrl, setPrintBlobUrl] = useState<string | null>(null);
+  const issuedReportCacheRef = useRef<{
+    fingerprint: string;
+    documentNumber: string;
+    verificationCode: string;
+    issuedDate: string;
+  } | null>(null);
 
   useEffect(() => {
     Promise.all([
@@ -130,17 +143,28 @@ export function ReportsPage() {
     );
   }, [dataset.rows, searchQuery]);
 
-  const buildPdfBlob = useCallback((): { blob: Blob; filename: string } => {
+  const buildPdfBlob = useCallback(async (): Promise<{
+    blob: Blob;
+    filename: string;
+    documentNumber: string;
+    verificationCode: string;
+  }> => {
     const selectedProgram = programs.find((p) => p.id === programFilter) || null;
     const selectedPeriod = periods.find((p) => p.id === periodFilter) || null;
     const institutionName = systemSettings?.app_name?.trim() || 'TAFlow';
-    const facultyName =
-      selectedProgram?.department?.name ||
-      profile?.department?.name ||
-      'Semua Fakultas Akademik';
+
+    const scopedDepartment =
+      selectedProgram?.department ||
+      (profile?.role_code === 'program_admin' ? profile?.department : null) ||
+      null;
+
+    const facultyName = scopedDepartment?.name || 'Semua Fakultas Akademik';
+    const facultyCode = scopedDepartment?.code || null;
     const programName = selectedProgram
       ? `${selectedProgram.degree_level} ${selectedProgram.name}`
       : 'Semua Program Studi';
+    const programCode = selectedProgram?.code || null;
+
     const periodLabel = selectedPeriod
       ? `${selectedPeriod.name} (${selectedPeriod.academic_year})`
       : activePeriod
@@ -151,23 +175,129 @@ export function ReportsPage() {
         ? `${dateFrom ? formatDate(dateFrom) : 'Awal'} s/d ${dateTo ? formatDate(dateTo) : 'Sekarang'}`
         : 'Semua Tanggal';
 
-    const signerName =
-      selectedProgram?.department?.dean_name ||
-      profile?.department?.dean_name ||
-      (profile ? formatLecturerAcademicName(profile) : 'Administrator Akademik');
-    const signerTitle = selectedProgram?.department?.name
-      ? `Dekan ${selectedProgram.department.name}`
-      : selectedProgram
-        ? `Ketua Program Studi ${selectedProgram.name}`
-        : 'Administrator Akademik TA FLOW';
+    const profileAcademicName = profile ? formatLecturerAcademicName(profile) : null;
+    const certSigName = systemSettings?.certificate_config?.signatory_name?.trim() || null;
+    const certSigNip = systemSettings?.certificate_config?.signatory_nip?.trim() || null;
 
-    const blob = generateAcademicReportPdf({
+    let signerName = profileAcademicName || 'Administrator Akademik';
+    let signerTitle =
+      profile?.position?.trim() ||
+      (profile?.role_code === 'super_admin'
+        ? 'Super Admin Akademik TA FLOW'
+        : 'Administrator Akademik TA FLOW');
+    let signerNip: string | null = profile?.nim_nip || null;
+
+    if (scopedDepartment?.dean_name?.trim()) {
+      const deanName = scopedDepartment.dean_name.trim();
+      signerName = deanName;
+      signerTitle = `Dekan ${scopedDepartment.name}`;
+      const isProfileDean =
+        profile &&
+        (profile.full_name.trim() === deanName || profileAcademicName === deanName);
+      signerNip =
+        scopedDepartment.dean_nip?.trim() ||
+        (certSigName === deanName ? certSigNip : null) ||
+        (isProfileDean ? profile?.nim_nip || null : null);
+    } else if (selectedProgram) {
+      signerTitle = profile?.position?.trim() || `Ketua Program Studi ${selectedProgram.name}`;
+    }
+
+    const issuedDate = new Date().toISOString().slice(0, 10);
+    const fingerprint = JSON.stringify({
+      reportType,
+      programFilter,
+      periodFilter,
+      statusFilter,
+      dateFrom,
+      dateTo,
+      searchQuery: searchQuery.trim(),
+      rowCount: displayedRows.length,
+      firstId: displayedRows[0]?.id ?? null,
+      lastId: displayedRows[displayedRows.length - 1]?.id ?? null,
+      signerName,
+      signerTitle,
+      signerNip,
+    });
+
+    const stampInfo = resolveStampLabelSet({
+      institutionName,
+      facultyName,
+      facultyCode,
+      programName,
+      programCode,
+    });
+
+    let docNumber = '';
+    let verificationCode = '';
+    let effectiveIssuedDate = issuedDate;
+
+    if (issuedReportCacheRef.current?.fingerprint === fingerprint) {
+      docNumber = issuedReportCacheRef.current.documentNumber;
+      verificationCode = issuedReportCacheRef.current.verificationCode;
+      effectiveIssuedDate = issuedReportCacheRef.current.issuedDate;
+    } else {
+      const reportTypeLabel =
+        REPORT_TYPES.find((r) => r.id === reportType)?.label.replace(/^\d+\.\s*/, '') ||
+        dataset.title;
+
+      const { data: registered, error: regError } = await supabase.rpc(
+        'register_academic_report_verification',
+        {
+          p_report_type: reportType,
+          p_document_type: reportTypeLabel,
+          p_document_title: dataset.title,
+          p_institution_name: institutionName,
+          p_faculty_name: facultyName,
+          p_faculty_code: facultyCode,
+          p_program_name: programName,
+          p_program_code: programCode,
+          p_stamp_unit: stampInfo.stampUnitLabel,
+          p_signer_name: signerName,
+          p_signer_title: signerTitle,
+          p_signer_nip: signerNip,
+          p_issued_date: issuedDate,
+          p_metadata: {
+            period_label: periodLabel,
+            date_range_label: dateRangeLabel,
+            row_count: displayedRows.length,
+            status_filter: statusFilter,
+          },
+        }
+      );
+
+      if (!regError && registered) {
+        const rec = registered as DocumentVerificationRecord;
+        docNumber = rec.document_number;
+        verificationCode = rec.verification_code;
+        effectiveIssuedDate = rec.issued_date || issuedDate;
+      } else {
+        const unitSlug = (programCode || facultyCode || 'AKAD')
+          .replace(/[^a-zA-Z0-9]/g, '')
+          .toUpperCase();
+        const instSlug = institutionName.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8) || 'TAFLOW';
+        const stampHash = Math.random().toString(36).slice(2, 6).toUpperCase();
+        docNumber = `LAP/${unitSlug}/${instSlug}/${stampHash}/${issuedDate.slice(0, 4)}`;
+        verificationCode = `TFR-${reportType.slice(0, 4).toUpperCase()}-${stampHash}${issuedDate.slice(5, 7)}`;
+      }
+
+      issuedReportCacheRef.current = {
+        fingerprint,
+        documentNumber: docNumber,
+        verificationCode,
+        issuedDate: effectiveIssuedDate,
+      };
+    }
+
+    const verificationUrl = buildDocumentVerificationUrl(verificationCode);
+    const blob = await generateAcademicReportPdf({
       reportType,
       reportTitle: dataset.title,
       reportSubtitle: dataset.subtitle,
       institutionName,
       facultyName,
+      facultyCode,
       programName,
+      programCode,
       periodLabel,
       dateRangeLabel,
       generatedBy: profile?.full_name || 'Administrator',
@@ -175,25 +305,30 @@ export function ReportsPage() {
       generatedAt: formatDateTime(new Date().toISOString()),
       signerName,
       signerTitle,
-      signerNip: profile?.nim_nip || null,
+      signerNip,
       contactEmail: systemSettings?.email_config?.sender_email || null,
+      documentNumber: docNumber,
+      verificationCode,
+      verificationUrl,
+      issuedDate: effectiveIssuedDate,
       rows: displayedRows,
       stats: dataset.stats,
     });
 
-    const dateStamp = new Date().toISOString().slice(0, 10);
-    const filename = `taflow_laporan_${reportType}_${dateStamp}.pdf`;
-    return { blob, filename };
+    const filename = `taflow_laporan_${reportType}_${effectiveIssuedDate}.pdf`;
+    return { blob, filename, documentNumber: docNumber, verificationCode };
   }, [
     programs,
     programFilter,
     periods,
     periodFilter,
+    statusFilter,
     systemSettings,
     profile,
     activePeriod,
     dateFrom,
     dateTo,
+    searchQuery,
     reportType,
     dataset.title,
     dataset.subtitle,
@@ -204,7 +339,7 @@ export function ReportsPage() {
   const handlePreviewPdf = async () => {
     setPdfBusy('preview');
     try {
-      const { blob, filename } = buildPdfBlob();
+      const { blob, filename } = await buildPdfBlob();
       const nextUrl = URL.createObjectURL(blob);
       setPreviewUrl((prev) => {
         if (prev) URL.revokeObjectURL(prev);
@@ -229,11 +364,16 @@ export function ReportsPage() {
       let urlToDownload = existingUrl;
       let fileToSave = existingName;
       let tempCreated = false;
+      let docMeta: { documentNumber?: string; verificationCode?: string } = {};
 
       if (!urlToDownload || !fileToSave) {
-        const { blob, filename } = buildPdfBlob();
-        urlToDownload = URL.createObjectURL(blob);
-        fileToSave = filename;
+        const res = await buildPdfBlob();
+        urlToDownload = URL.createObjectURL(res.blob);
+        fileToSave = res.filename;
+        docMeta = {
+          documentNumber: res.documentNumber,
+          verificationCode: res.verificationCode,
+        };
         tempCreated = true;
       }
 
@@ -251,6 +391,7 @@ export function ReportsPage() {
       await logActivity('export_academic_report_pdf', 'reports', null, {
         report_type: reportType,
         row_count: displayedRows.length,
+        ...docMeta,
       });
       showToast('PDF laporan berhasil diunduh', 'success');
     } catch (err) {
@@ -269,7 +410,7 @@ export function ReportsPage() {
     try {
       let urlToPrint = existingUrl;
       if (!urlToPrint) {
-        const { blob } = buildPdfBlob();
+        const { blob } = await buildPdfBlob();
         urlToPrint = URL.createObjectURL(blob);
         setPrintBlobUrl((prev) => {
           if (prev) URL.revokeObjectURL(prev);

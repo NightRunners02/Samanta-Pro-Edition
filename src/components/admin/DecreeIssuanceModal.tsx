@@ -73,13 +73,30 @@ export function DecreeIssuanceModal({
         issuedDate: today,
       })
     );
-    setIssuerName(
+    const defaultIssuerName =
       latest?.issuer_name ||
-        dept?.dean_name ||
-        (profile ? formatLecturerAcademicName(profile) : 'Dekan Fakultas')
-    );
-    setIssuerTitle(latest?.issuer_title || `Dekan ${dept?.name || 'Fakultas Akademik'}`);
-    setIssuerNip(latest?.issuer_nip ?? profile?.nim_nip ?? '');
+      dept?.dean_name ||
+      (profile ? formatLecturerAcademicName(profile) : `Dekan ${dept?.name || 'Fakultas'}`);
+    const defaultIssuerTitle =
+      latest?.issuer_title ||
+      (latest?.issuer_name || dept?.dean_name
+        ? `Dekan ${dept?.name || 'Fakultas Akademik'}`
+        : profile?.position || `Pejabat Akademik ${dept?.name || 'Fakultas'}`);
+    const matchesLoggedInAdmin =
+      profile &&
+      (defaultIssuerName.trim() === formatLecturerAcademicName(profile) ||
+        defaultIssuerName.trim() === profile.full_name.trim());
+    const defaultIssuerNip =
+      latest?.issuer_nip ??
+      (dept?.dean_name && defaultIssuerName.trim() === dept.dean_name.trim()
+        ? dept.dean_nip || (matchesLoggedInAdmin ? profile?.nim_nip : '') || ''
+        : matchesLoggedInAdmin
+          ? profile?.nim_nip || ''
+          : '');
+
+    setIssuerName(defaultIssuerName);
+    setIssuerTitle(defaultIssuerTitle);
+    setIssuerNip(defaultIssuerNip);
 
     setPeekingNumber(true);
     peekNextDecreeLetterNumber({

@@ -435,6 +435,7 @@ export function ProgramManagementPage() {
   const [deptCode, setDeptCode] = useState('');
   const [deptName, setDeptName] = useState('');
   const [deptDean, setDeptDean] = useState('');
+  const [deptDeanNip, setDeptDeanNip] = useState('');
   const [deptActive, setDeptActive] = useState(true);
 
   // Program modal state
@@ -503,6 +504,7 @@ export function ProgramManagementPage() {
     setDeptCode('');
     setDeptName('');
     setDeptDean('');
+    setDeptDeanNip('');
     setDeptActive(true);
     setDeptOpen(true);
   };
@@ -512,6 +514,7 @@ export function ProgramManagementPage() {
     setDeptCode(d.code);
     setDeptName(d.name);
     setDeptDean(d.dean_name || '');
+    setDeptDeanNip(d.dean_nip || '');
     setDeptActive(d.is_active);
     setDeptOpen(true);
   };
@@ -523,6 +526,7 @@ export function ProgramManagementPage() {
       code: deptCode.trim(),
       name: deptName.trim(),
       dean_name: deptDean.trim() || null,
+      dean_nip: deptDeanNip.trim() || null,
       is_active: deptActive,
     };
 
@@ -701,7 +705,16 @@ export function ProgramManagementPage() {
   const deptColumns: ColumnDef<Department>[] = [
     { key: 'code', header: 'Kode', render: (r) => <span className="font-mono font-medium">{r.code}</span> },
     { key: 'name', header: 'Nama Fakultas', render: (r) => <span className="font-medium">{r.name}</span> },
-    { key: 'dean', header: 'Dekan', render: (r) => <span className="text-slate-600 dark:text-slate-300">{r.dean_name || '—'}</span> },
+    {
+      key: 'dean',
+      header: 'Dekan',
+      render: (r) => (
+        <div>
+          <p className="text-slate-700 dark:text-slate-200">{r.dean_name || '—'}</p>
+          {r.dean_nip && <p className="text-[11px] font-mono text-slate-400">NIP. {r.dean_nip}</p>}
+        </div>
+      ),
+    },
     { key: 'status', header: 'Status', render: (r) => <StatusBadge status={r.is_active ? 'active' : 'inactive'} /> },
     {
       key: 'actions',
@@ -859,6 +872,15 @@ export function ProgramManagementPage() {
               value={deptDean}
               onChange={(e) => setDeptDean(e.target.value)}
               className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block font-medium mb-1">NIP / NIDN Dekan (Opsional)</label>
+            <input
+              placeholder="Contoh: 197501012000031001"
+              value={deptDeanNip}
+              onChange={(e) => setDeptDeanNip(e.target.value)}
+              className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
             />
           </div>
           <label className="flex items-center gap-2 pt-1 cursor-pointer">
