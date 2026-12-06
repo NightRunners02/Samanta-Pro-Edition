@@ -220,52 +220,83 @@ export function ExaminerSchedulePage() {
     if (!profile || !scoringRow) return;
     setSaving(true);
 
-    const { error: scoreErr } = await supabase.from('exam_scores').upsert(
-      {
-        schedule_id: scoringRow.schedule_id,
-        thesis_id: scoringRow.thesis_id,
-        examiner_id: profile.id,
-        presentation_score: presentation,
-        substance_score: substance,
-        methodology_score: methodology,
-        results_score: results,
-        mastery_score: mastery,
-        revision_score: revision,
-        weighted_total: computedTotal,
-        evaluation_notes: evalNotes.trim() || null,
-        revision_notes: revNotes.trim() || null,
-        is_finalized: true,
-      },
-      { onConflict: 'schedule_id,examiner_id' }
-    );
+    const { error: rpcErr } = await supabase.rpc('submit_exam_score', {
+      p_schedule_id: scoringRow.schedule_id,
+      p_thesis_id: scoringRow.thesis_id,
+      p_presentation_score: presentation,
+      p_substance_score: substance,
+      p_methodology_score: methodology,
+      p_results_score: results,
+      p_mastery_score: mastery,
+      p_revision_score: revision,
+      p_weighted_total: computedTotal,
+      p_evaluation_notes: evalNotes.trim() || null,
+      p_revision_notes: revNotes.trim() || null,
+      p_approval_status: approvalStatus,
+      p_assignment_id: scoringRow.id,
+    });
 
-    if (scoreErr) {
-      setSaving(false);
-      showToast('Gagal menyimpan nilai ujian', 'error', scoreErr.message);
-      return;
-    }
+    if (rpcErr) {
+      const rpcMsg = (rpcErr.message || '').toLowerCase();
+      const isMissingRpc =
+        rpcErr.code === '42883' ||
+        rpcErr.code === 'PGRST202' ||
+        rpcMsg.includes('could not find the function') ||
+        rpcMsg.includes('does not exist');
 
-    await supabase
-      .from('examiner_assignments')
-      .update({
-        approval_status: approvalStatus,
-        revision_notes: revNotes.trim() || null,
-      })
-      .eq('id', scoringRow.id);
+      if (!isMissingRpc) {
+        setSaving(false);
+        showToast('Gagal menyimpan nilai ujian', 'error', rpcErr.message);
+        return;
+      }
 
-    if (approvalStatus === 'revision_required' && scoringRow.thesis?.student_id) {
-      await supabase.from('thesis_revisions').upsert(
+      const { error: scoreErr } = await supabase.from('exam_scores').upsert(
         {
-          thesis_id: scoringRow.thesis_id,
-          student_id: scoringRow.thesis.student_id,
           schedule_id: scoringRow.schedule_id,
-          status: 'needs_revision',
-          examiner_notes: revNotes.trim() || 'Silakan unggah dokumen revisi sesuai catatan penguji.',
-          reviewed_by: profile.id,
-          reviewed_at: new Date().toISOString(),
+          thesis_id: scoringRow.thesis_id,
+          examiner_id: profile.id,
+          presentation_score: presentation,
+          substance_score: substance,
+          methodology_score: methodology,
+          results_score: results,
+          mastery_score: mastery,
+          revision_score: revision,
+          weighted_total: computedTotal,
+          evaluation_notes: evalNotes.trim() || null,
+          revision_notes: revNotes.trim() || null,
+          is_finalized: true,
         },
-        { onConflict: 'thesis_id' }
+        { onConflict: 'schedule_id,examiner_id' }
       );
+
+      if (scoreErr) {
+        setSaving(false);
+        showToast('Gagal menyimpan nilai ujian', 'error', scoreErr.message);
+        return;
+      }
+
+      await supabase
+        .from('examiner_assignments')
+        .update({
+          approval_status: approvalStatus,
+          revision_notes: revNotes.trim() || null,
+        })
+        .eq('id', scoringRow.id);
+
+      if (approvalStatus === 'revision_required' && scoringRow.thesis?.student_id) {
+        await supabase.from('thesis_revisions').upsert(
+          {
+            thesis_id: scoringRow.thesis_id,
+            student_id: scoringRow.thesis.student_id,
+            schedule_id: scoringRow.schedule_id,
+            status: 'needs_revision',
+            examiner_notes: revNotes.trim() || 'Silakan unggah dokumen revisi sesuai catatan penguji.',
+            reviewed_by: profile.id,
+            reviewed_at: new Date().toISOString(),
+          },
+          { onConflict: 'thesis_id' }
+        );
+      }
     }
 
     if (scoringRow.thesis?.student_id) {

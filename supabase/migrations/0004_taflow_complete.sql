@@ -1004,7 +1004,10 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
   SELECT COALESCE(public.current_user_role() <> 'supervisor', TRUE)
-    AND NOT public.is_assigned_supervisor(p_thesis_id)
+    AND (
+      public.current_user_role() = 'examiner'
+      OR NOT public.is_assigned_supervisor(p_thesis_id)
+    )
     AND EXISTS (
       SELECT 1 FROM public.examiner_assignments
       WHERE thesis_id = p_thesis_id
@@ -3539,6 +3542,172 @@ $$;
 
 GRANT EXECUTE ON FUNCTION public.log_examiner_document_view(UUID, UUID, TEXT) TO authenticated;
 
+-- RPC for assigned examiners / admins to submit or update exam scores atomically without RLS edge-case failures
+CREATE OR REPLACE FUNCTION public.submit_exam_score(
+  p_schedule_id UUID,
+  p_thesis_id UUID,
+  p_presentation_score NUMERIC,
+  p_substance_score NUMERIC,
+  p_methodology_score NUMERIC,
+  p_results_score NUMERIC,
+  p_mastery_score NUMERIC,
+  p_revision_score NUMERIC,
+  p_weighted_total NUMERIC,
+  p_evaluation_notes TEXT DEFAULT NULL,
+  p_revision_notes TEXT DEFAULT NULL,
+  p_approval_status TEXT DEFAULT 'approved',
+  p_assignment_id UUID DEFAULT NULL
+)
+RETURNS public.exam_scores
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_caller_id UUID := auth.uid();
+  v_caller public.profiles%ROWTYPE;
+  v_assignment public.examiner_assignments%ROWTYPE;
+  v_student_id UUID;
+  v_saved public.exam_scores%ROWTYPE;
+  v_clean_approval TEXT := CASE WHEN p_approval_status = 'revision_required' THEN 'revision_required' ELSE 'approved' END;
+  v_eval_notes TEXT := NULLIF(TRIM(COALESCE(p_evaluation_notes, '')), '');
+  v_rev_notes TEXT := NULLIF(TRIM(COALESCE(p_revision_notes, '')), '');
+BEGIN
+  IF v_caller_id IS NULL THEN
+    RAISE EXCEPTION 'Autentikasi diperlukan untuk menyimpan nilai ujian.';
+  END IF;
+
+  SELECT * INTO v_caller FROM public.profiles WHERE id = v_caller_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Profil penilai tidak ditemukan.';
+  END IF;
+
+  IF v_caller.role_code = 'supervisor' THEN
+    RAISE EXCEPTION 'Dosen Pembimbing tidak diperkenankan menginput nilai ujian akademik.';
+  END IF;
+
+  SELECT * INTO v_assignment
+  FROM public.examiner_assignments
+  WHERE schedule_id = p_schedule_id
+    AND thesis_id = p_thesis_id
+    AND lecturer_id = v_caller_id
+    AND examiner_role IN ('chair', 'examiner_1', 'examiner_2')
+  LIMIT 1;
+
+  IF NOT FOUND AND v_caller.role_code NOT IN ('super_admin', 'program_admin') THEN
+    RAISE EXCEPTION 'Anda tidak terdaftar sebagai Dosen Penguji yang berwenang untuk jadwal ujian ini.';
+  END IF;
+
+  IF p_presentation_score < 0 OR p_presentation_score > 100
+     OR p_substance_score < 0 OR p_substance_score > 100
+     OR p_methodology_score < 0 OR p_methodology_score > 100
+     OR p_results_score < 0 OR p_results_score > 100
+     OR p_mastery_score < 0 OR p_mastery_score > 100
+     OR p_revision_score < 0 OR p_revision_score > 100
+     OR p_weighted_total < 0 OR p_weighted_total > 100 THEN
+    RAISE EXCEPTION 'Seluruh komponen nilai harus berada di rentang 0 sampai 100.';
+  END IF;
+
+  INSERT INTO public.exam_scores (
+    schedule_id,
+    thesis_id,
+    examiner_id,
+    presentation_score,
+    substance_score,
+    methodology_score,
+    results_score,
+    mastery_score,
+    revision_score,
+    weighted_total,
+    evaluation_notes,
+    revision_notes,
+    is_finalized
+  )
+  VALUES (
+    p_schedule_id,
+    p_thesis_id,
+    v_caller_id,
+    p_presentation_score,
+    p_substance_score,
+    p_methodology_score,
+    p_results_score,
+    p_mastery_score,
+    p_revision_score,
+    p_weighted_total,
+    v_eval_notes,
+    v_rev_notes,
+    TRUE
+  )
+  ON CONFLICT (schedule_id, examiner_id) DO UPDATE
+  SET
+    thesis_id = EXCLUDED.thesis_id,
+    presentation_score = EXCLUDED.presentation_score,
+    substance_score = EXCLUDED.substance_score,
+    methodology_score = EXCLUDED.methodology_score,
+    results_score = EXCLUDED.results_score,
+    mastery_score = EXCLUDED.mastery_score,
+    revision_score = EXCLUDED.revision_score,
+    weighted_total = EXCLUDED.weighted_total,
+    evaluation_notes = EXCLUDED.evaluation_notes,
+    revision_notes = EXCLUDED.revision_notes,
+    is_finalized = TRUE,
+    updated_at = NOW()
+  RETURNING * INTO v_saved;
+
+  IF p_assignment_id IS NOT NULL THEN
+    UPDATE public.examiner_assignments
+    SET approval_status = v_clean_approval,
+        revision_notes = v_rev_notes
+    WHERE id = p_assignment_id
+      AND lecturer_id = v_caller_id;
+  ELSIF v_assignment.id IS NOT NULL THEN
+    UPDATE public.examiner_assignments
+    SET approval_status = v_clean_approval,
+        revision_notes = v_rev_notes
+    WHERE id = v_assignment.id;
+  END IF;
+
+  IF v_clean_approval = 'revision_required' THEN
+    SELECT student_id INTO v_student_id
+    FROM public.thesis_submissions
+    WHERE id = p_thesis_id;
+
+    IF v_student_id IS NOT NULL THEN
+      INSERT INTO public.thesis_revisions (
+        thesis_id,
+        student_id,
+        schedule_id,
+        status,
+        examiner_notes,
+        reviewed_by,
+        reviewed_at
+      )
+      VALUES (
+        p_thesis_id,
+        v_student_id,
+        p_schedule_id,
+        'needs_revision',
+        COALESCE(v_rev_notes, 'Silakan unggah dokumen revisi sesuai catatan penguji.'),
+        v_caller_id,
+        NOW()
+      )
+      ON CONFLICT (thesis_id) DO UPDATE
+      SET
+        schedule_id = EXCLUDED.schedule_id,
+        status = 'needs_revision',
+        examiner_notes = EXCLUDED.examiner_notes,
+        reviewed_by = EXCLUDED.reviewed_by,
+        reviewed_at = EXCLUDED.reviewed_at,
+        updated_at = NOW();
+    END IF;
+  END IF;
+
+  RETURN v_saved;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.submit_exam_score(UUID, UUID, NUMERIC, NUMERIC, NUMERIC, NUMERIC, NUMERIC, NUMERIC, NUMERIC, TEXT, TEXT, TEXT, UUID) TO authenticated;
+
 -- Trigger 1: thesis_submissions -> Superadmin
 CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_thesis()
 RETURNS TRIGGER
@@ -4446,14 +4615,56 @@ CREATE POLICY "scores_select" ON public.exam_scores FOR SELECT USING (
 
 DROP POLICY IF EXISTS "scores_insert_examiner" ON public.exam_scores;
 CREATE POLICY "scores_insert_examiner" ON public.exam_scores FOR INSERT WITH CHECK (
-  (examiner_id = auth.uid() AND public.is_strict_examiner(thesis_id))
-  OR public.is_program_admin()
+  public.is_program_admin()
+  OR (
+    examiner_id = auth.uid()
+    AND (
+      public.is_strict_examiner(thesis_id)
+      OR EXISTS (
+        SELECT 1 FROM public.examiner_assignments ea
+        WHERE ea.schedule_id = exam_scores.schedule_id
+          AND ea.thesis_id = exam_scores.thesis_id
+          AND ea.lecturer_id = auth.uid()
+          AND ea.examiner_role IN ('chair', 'examiner_1', 'examiner_2')
+          AND COALESCE(public.current_user_role() <> 'supervisor', TRUE)
+      )
+    )
+  )
 );
 
 DROP POLICY IF EXISTS "scores_update_examiner" ON public.exam_scores;
 CREATE POLICY "scores_update_examiner" ON public.exam_scores FOR UPDATE USING (
-  (examiner_id = auth.uid() AND public.is_strict_examiner(thesis_id))
-  OR public.is_program_admin()
+  public.is_program_admin()
+  OR (
+    examiner_id = auth.uid()
+    AND (
+      public.is_strict_examiner(thesis_id)
+      OR EXISTS (
+        SELECT 1 FROM public.examiner_assignments ea
+        WHERE ea.schedule_id = exam_scores.schedule_id
+          AND ea.thesis_id = exam_scores.thesis_id
+          AND ea.lecturer_id = auth.uid()
+          AND ea.examiner_role IN ('chair', 'examiner_1', 'examiner_2')
+          AND COALESCE(public.current_user_role() <> 'supervisor', TRUE)
+      )
+    )
+  )
+) WITH CHECK (
+  public.is_program_admin()
+  OR (
+    examiner_id = auth.uid()
+    AND (
+      public.is_strict_examiner(thesis_id)
+      OR EXISTS (
+        SELECT 1 FROM public.examiner_assignments ea
+        WHERE ea.schedule_id = exam_scores.schedule_id
+          AND ea.thesis_id = exam_scores.thesis_id
+          AND ea.lecturer_id = auth.uid()
+          AND ea.examiner_role IN ('chair', 'examiner_1', 'examiner_2')
+          AND COALESCE(public.current_user_role() <> 'supervisor', TRUE)
+      )
+    )
+  )
 );
 
 -- Thesis Revisions RLS (Post-Exam Revision Workflow: Student, Assigned Supervisors, Assigned Examiners, Admin)

@@ -68,7 +68,7 @@ export function TitleSubmissionPage() {
         supabase
           .from('profiles')
           .select('*')
-          .in('role_code', ['supervisor', 'examiner'])
+          .eq('role_code', 'supervisor')
           .eq('is_active', true)
           .order('full_name'),
         supabase.rpc('get_lecturer_quota_summary'),

@@ -336,8 +336,11 @@ export function SupervisorAssignmentPage() {
     const existing = assignments.filter((a) => a.thesis_id === t.id);
     const p1 = existing.find((e) => e.supervisor_role === 'primary');
     const p2 = existing.find((e) => e.supervisor_role === 'secondary');
-    setSup1(p1?.lecturer_id || t.proposed_supervisor_1 || '');
-    setSup2(p2?.lecturer_id || t.proposed_supervisor_2 || '');
+    const validSupervisorIds = new Set(lecturers.map((l) => l.id));
+    const proposed1 = t.proposed_supervisor_1 && validSupervisorIds.has(t.proposed_supervisor_1) ? t.proposed_supervisor_1 : '';
+    const proposed2 = t.proposed_supervisor_2 && validSupervisorIds.has(t.proposed_supervisor_2) ? t.proposed_supervisor_2 : '';
+    setSup1(p1?.lecturer_id || proposed1);
+    setSup2(p2?.lecturer_id || proposed2);
   };
 
   const handleSave = async () => {
