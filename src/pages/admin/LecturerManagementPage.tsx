@@ -34,6 +34,7 @@ export function LecturerManagementPage() {
   const [position, setPosition] = useState('Lektor');
   const [researchField, setResearchField] = useState('');
   const [quota, setQuota] = useState(10);
+  const [examinerQuota, setExaminerQuota] = useState(10);
   const [schedule, setSchedule] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -116,6 +117,7 @@ export function LecturerManagementPage() {
     setPosition('Lektor');
     setResearchField('');
     setQuota(10);
+    setExaminerQuota(10);
     setSchedule('');
     setModalOpen(true);
   };
@@ -129,7 +131,8 @@ export function LecturerManagementPage() {
     setProgId(l.program_id || '');
     setPosition(l.position || 'Lektor');
     setResearchField(l.research_field || '');
-    setQuota(l.max_supervisee_quota || 10);
+    setQuota(l.max_supervisee_quota ?? 10);
+    setExaminerQuota(l.max_examiner_quota ?? 10);
     setSchedule(l.consultation_schedule || '');
     setModalOpen(true);
   };
@@ -163,6 +166,7 @@ export function LecturerManagementPage() {
           position: position.trim() || null,
           research_field: researchField.trim() || null,
           max_supervisee_quota: quota,
+          max_examiner_quota: examinerQuota,
           consultation_schedule: schedule.trim() || null,
         })
         .eq('id', editing.id);
@@ -205,6 +209,13 @@ export function LecturerManagementPage() {
       }
       const userId = (created as { user_id?: string } | null)?.user_id;
       if (userId) {
+        if (examinerQuota !== 10) {
+          await supabase.rpc('admin_update_lecturer_quotas', {
+            p_lecturer_id: userId,
+            p_max_supervisee_quota: quota,
+            p_max_examiner_quota: examinerQuota,
+          });
+        }
         await logActivity('create_lecturer', 'profiles', userId, { roleCode });
       }
       showToast('Dosen berhasil ditambahkan', 'success');
@@ -473,10 +484,21 @@ export function LecturerManagementPage() {
               <label className="block font-medium mb-1">Kuota Mahasiswa Bimbingan</label>
               <input
                 type="number"
-                min={1}
-                max={50}
+                min={0}
+                max={100}
                 value={quota}
                 onChange={(e) => setQuota(Number(e.target.value))}
+                className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Kuota Dosen Penguji</label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={examinerQuota}
+                onChange={(e) => setExaminerQuota(Number(e.target.value))}
                 className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
             </div>

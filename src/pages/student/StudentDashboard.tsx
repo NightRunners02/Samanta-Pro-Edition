@@ -21,9 +21,10 @@ import {
   YAxis,
 } from 'recharts';
 import { GraduationCertificateSection } from '../../components/student/GraduationCertificateSection';
+import { GuidanceProgressPanel } from '../../components/student/GuidanceProgressPanel';
 import { SupportingDecreesSection } from '../../components/student/SupportingDecreesSection';
 import { CardGridSkeleton } from '../../components/ui/Skeleton';
-import { StatusBadge } from '../../components/ui/StatusBadge';
+import { PLAGIARISM_STATUS_LABELS, StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import {
   ensureInitialDecreeIfEligible,
@@ -45,6 +46,7 @@ import type {
   AppNotification,
   DecreeType,
   DefenseRegistration,
+  DocumentReview,
   ExamSchedule,
   ExamScore,
   ExaminerAssignment,
@@ -53,6 +55,7 @@ import type {
   OfficialDecree,
   PlagiarismCheck,
   SupervisionSession,
+  ThesisDocument,
   ThesisProgress,
   ThesisRevision,
   ThesisSubmission,
@@ -79,6 +82,8 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
   const [supervisors, setSupervisors] = useState<ThesisSupervisor[]>([]);
   const [chapters, setChapters] = useState<ThesisProgress[]>([]);
   const [sessions, setSessions] = useState<SupervisionSession[]>([]);
+  const [chapterDocs, setChapterDocs] = useState<ThesisDocument[]>([]);
+  const [docReviews, setDocReviews] = useState<DocumentReview[]>([]);
   const [defense, setDefense] = useState<DefenseRegistration | null>(null);
   const [thesisRevision, setThesisRevision] = useState<ThesisRevision | null>(null);
   const [schedules, setSchedules] = useState<ExamSchedule[]>([]);
@@ -146,6 +151,7 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
         { data: supData },
         { data: chapData },
         { data: sessData },
+        { data: docsData },
         { data: defData },
         { data: revData },
         { data: scoreData },
@@ -167,9 +173,14 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
           .order('chapter_number'),
         supabase
           .from('supervision_sessions')
-          .select('*')
+          .select('*, lecturer:profiles!supervision_sessions_lecturer_id_fkey(id, full_name, nim_nip)')
           .eq('thesis_id', currentThesis.id)
           .order('scheduled_date', { ascending: false }),
+        supabase
+          .from('thesis_documents')
+          .select('*')
+          .eq('thesis_id', currentThesis.id)
+          .order('created_at', { ascending: false }),
         supabase
           .from('defense_registrations')
           .select('*')
@@ -213,9 +224,11 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
           .eq('thesis_id', currentThesis.id),
       ]);
 
+      const loadedDocs = (docsData || []) as ThesisDocument[];
       setSupervisors((supData || []) as ThesisSupervisor[]);
       setChapters((chapData || []) as ThesisProgress[]);
       setSessions((sessData || []) as SupervisionSession[]);
+      setChapterDocs(loadedDocs);
       setDefense((defData as DefenseRegistration) || null);
       setThesisRevision((revData as ThesisRevision) || null);
       setScores((scoreData || []) as ExamScore[]);
@@ -224,7 +237,22 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
       setCertificates((certData || []) as GraduationCertificate[]);
       setDecrees((decreeData || []) as OfficialDecree[]);
       setDefenseExaminers((examinerData || []) as ExaminerAssignment[]);
+
+      const docIds = loadedDocs.map((d) => d.id);
+      if (docIds.length > 0) {
+        const { data: reviewRows } = await supabase
+          .from('document_reviews')
+          .select('*, reviewer:profiles!document_reviews_reviewer_id_fkey(id, full_name, role_code)')
+          .in('document_id', docIds)
+          .order('created_at', { ascending: false })
+          .limit(30);
+        setDocReviews((reviewRows || []) as DocumentReview[]);
+      } else {
+        setDocReviews([]);
+      }
     } else {
+      setChapterDocs([]);
+      setDocReviews([]);
       setThesisRevision(null);
       setCertificates([]);
       setDecrees([]);
@@ -244,6 +272,8 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_supervisors', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_progress', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'supervision_sessions', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'thesis_documents', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'document_reviews' }, () => loadAll({ silent: true }))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_schedules', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'examiner_assignments' }, () => loadAll({ silent: true }))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'defense_registrations', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
@@ -436,9 +466,11 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
           ? 'rejected'
           : plagiarism.status === 'revision_required'
             ? 'needs_revision'
-            : plagiarism.status === 'pending_verification'
-              ? 'pending'
-              : 'not_started';
+            : plagiarism.status === 'under_verification'
+              ? 'in_progress'
+              : plagiarism.status === 'pending_verification'
+                ? 'pending'
+                : 'not_started';
 
     const gradStatus: StepState = !graduation
       ? 'not_started'
@@ -601,7 +633,9 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
                     {step.label}
                   </p>
                   <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 capitalize">
-                    {step.status.replace(/_/g, ' ')}
+                    {step.num === 7 && plagiarism?.status
+                      ? PLAGIARISM_STATUS_LABELS[plagiarism.status] || step.status.replace(/_/g, ' ')
+                      : step.status.replace(/_/g, ' ')}
                   </p>
                 </div>
               </button>
@@ -657,7 +691,18 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
         </div>
       </div>
 
-      {/* Berkas Pendukung (SK Pembimbing & SK Penguji) */}
+      {/* Progress Bimbingan, Status Per Bab & Riwayat Bimbingan */}
+      <GuidanceProgressPanel
+        thesis={thesis}
+        supervisors={supervisors}
+        chapters={chapters}
+        sessions={sessions}
+        chapterDocs={chapterDocs}
+        docReviews={docReviews}
+        onNavigate={onNavigate}
+      />
+
+      {/* Berkas Pendukung: SK KOP Resmi (SK Pembimbing & SK Penguji) */}
       <SupportingDecreesSection
         decrees={decrees}
         supervisorEligible={supervisorDecreeEligible}

@@ -507,7 +507,9 @@ export async function fetchAcademicReportData(
     );
 
     const passedCount = rows.filter((r) => r._rawStatus === 'approved').length;
-    const pendingCount = rows.filter((r) => r._rawStatus === 'pending_verification').length;
+    const pendingCount = rows.filter(
+      (r) => r._rawStatus === 'pending_verification' || r._rawStatus === 'under_verification'
+    ).length;
     const validSims = rows.filter((r) => Number(r._simPct) >= 0);
     const avgSim =
       validSims.length > 0

@@ -153,16 +153,20 @@ export function PostDefenseStepper({
       title: 'Cek & Verifikasi Plagiasi',
       caption:
         plagiarism?.status === 'approved'
-          ? `Lolos (${plagiarism.similarity_percent ?? 0}%)`
-          : plagiarism?.status === 'pending_verification'
-            ? 'Menunggu verifikasi Prodi'
-            : plagiarism?.status === 'revision_required'
-              ? 'Perlu unggah ulang'
-              : plagiarism?.status === 'rejected'
-                ? 'Melebihi batas ambang'
-                : defenseDone
-                  ? 'Unggah laporan plagiasi'
-                  : 'Dibuka pasca sidang',
+          ? plagiarism.is_result_published && plagiarism.similarity_percent !== null
+            ? `Selesai (${plagiarism.similarity_percent}%)`
+            : 'Selesai diverifikasi'
+          : plagiarism?.status === 'under_verification'
+            ? 'Sedang diverifikasi Admin'
+            : plagiarism?.status === 'pending_verification'
+              ? 'Menunggu verifikasi Admin'
+              : plagiarism?.status === 'revision_required'
+                ? 'Perlu perbaikan URL'
+                : plagiarism?.status === 'rejected'
+                  ? 'Pengajuan ditolak'
+                  : defenseDone
+                    ? 'Kirim URL dokumen'
+                    : 'Dibuka pasca sidang',
       status: step3Status,
       pageId: 'plagiarism',
       isCurrent: currentPage === 'plagiarism',

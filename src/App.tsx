@@ -5,6 +5,7 @@ import { ToastProvider } from './contexts/ToastContext';
 import { DatabaseSetupView } from './components/DatabaseSetupView';
 import { AppShell } from './components/layout/AppShell';
 import { AuthPages } from './pages/auth/AuthPages';
+import { LandingPage } from './pages/public/LandingPage';
 import { getNavItemsForRole } from './config/navigation';
 
 // Student Pages
@@ -63,6 +64,7 @@ import {
 
 // Shared Pages
 import { CertificateVerificationPage } from './pages/shared/CertificateVerificationPage';
+import { LecturerQuotaPage } from './pages/shared/LecturerQuotaPage';
 import { NotificationsPage } from './pages/shared/NotificationsPage';
 import { ProfileSettingsPage } from './pages/shared/ProfileSettingsPage';
 import { Loader2 } from 'lucide-react';
@@ -87,6 +89,7 @@ function extractVerificationCodeFromLocation(): string | null {
 function TAFlowRouter() {
   const { user, profile, loading, schemaMissing, isPasswordRecovery, refreshSettings } = useAuth();
   const [activePage, setActivePage] = useState<string>('dashboard');
+  const [authViewMode, setAuthViewMode] = useState<'landing' | 'login' | 'register'>('landing');
   const [verifyCode, setVerifyCode] = useState<string | null>(() => extractVerificationCodeFromLocation());
 
   useEffect(() => {
@@ -133,13 +136,31 @@ function TAFlowRouter() {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 gap-3">
         <Loader2 className="w-6 h-6 animate-spin text-blue-700 dark:text-cyan-400" />
-        <p className="text-xs font-medium">Memuat sesi TAFlow...</p>
+        <p className="text-xs font-medium">Memuat sesi Samanta – TAFlow...</p>
       </div>
     );
   }
 
   if (!user || isPasswordRecovery) {
-    return <AuthPages />;
+    if (!isPasswordRecovery && authViewMode === 'landing') {
+      return (
+        <LandingPage
+          onOpenAuth={(mode = 'login') => {
+            setAuthViewMode(mode);
+            window.scrollTo({ top: 0, behavior: 'auto' });
+          }}
+        />
+      );
+    }
+    return (
+      <AuthPages
+        initialView={authViewMode === 'register' ? 'register' : 'login'}
+        onBackToLanding={() => {
+          setAuthViewMode('landing');
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        }}
+      />
+    );
   }
 
   const renderPage = () => {
@@ -230,6 +251,10 @@ function TAFlowRouter() {
         return <SystemSettingsPage />;
 
       // Shared
+      case 'quota-supervisors':
+        return <LecturerQuotaPage category="supervisor" />;
+      case 'quota-examiners':
+        return <LecturerQuotaPage category="examiner" />;
       case 'notifications':
         return <NotificationsPage onNavigate={setActivePage} />;
       case 'profile':

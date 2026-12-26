@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   research_field TEXT,
   consultation_schedule TEXT,
   max_supervisee_quota INTEGER NOT NULL DEFAULT 10 CHECK (max_supervisee_quota >= 0),
+  max_examiner_quota INTEGER NOT NULL DEFAULT 10 CHECK (max_examiner_quota >= 0),
   avatar_url TEXT,
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   notification_prefs JSONB NOT NULL DEFAULT '{"email": true, "realtime": true, "schedule_alerts": true, "review_alerts": true}'::jsonb,
@@ -118,6 +119,9 @@ CREATE TABLE IF NOT EXISTS public.profiles (
 
 CREATE INDEX IF NOT EXISTS idx_profiles_role ON public.profiles(role_code);
 CREATE INDEX IF NOT EXISTS idx_profiles_program ON public.profiles(program_id);
+
+ALTER TABLE public.profiles
+  ADD COLUMN IF NOT EXISTS max_examiner_quota INTEGER NOT NULL DEFAULT 10 CHECK (max_examiner_quota >= 0);
 CREATE INDEX IF NOT EXISTS idx_profiles_nim_nip ON public.profiles(nim_nip);
 
 -- 6. submission_requirements (Configurable by Admin per program & stage)
@@ -550,7 +554,80 @@ CREATE INDEX IF NOT EXISTS idx_plagiarism_thesis ON public.plagiarism_checks(the
 
 ALTER TABLE public.plagiarism_checks
   ADD COLUMN IF NOT EXISTS document_id UUID REFERENCES public.thesis_documents(id) ON DELETE SET NULL,
-  ADD COLUMN IF NOT EXISTS supporting_document_id UUID REFERENCES public.thesis_documents(id) ON DELETE SET NULL;
+  ADD COLUMN IF NOT EXISTS supporting_document_id UUID REFERENCES public.thesis_documents(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS submission_mode TEXT NOT NULL DEFAULT 'url',
+  ADD COLUMN IF NOT EXISTS has_submitted_url BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS url_received_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS url_version INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS checked_by_name TEXT,
+  ADD COLUMN IF NOT EXISTS recommendation TEXT,
+  ADD COLUMN IF NOT EXISTS is_result_published BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS published_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL;
+
+DO $$
+DECLARE
+  v_conname TEXT;
+BEGIN
+  FOR v_conname IN
+    SELECT c.conname FROM pg_constraint c
+    JOIN pg_class t ON c.conrelid = t.oid
+    JOIN pg_namespace n ON t.relnamespace = n.oid
+    WHERE n.nspname = 'public' AND t.relname = 'plagiarism_checks' AND c.contype = 'c'
+      AND pg_get_constraintdef(c.oid) ILIKE '%status%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.plagiarism_checks DROP CONSTRAINT IF EXISTS %I;', v_conname);
+  END LOOP;
+  ALTER TABLE public.plagiarism_checks ADD CONSTRAINT plagiarism_checks_status_check
+    CHECK (status IN ('not_submitted', 'pending_verification', 'under_verification', 'approved', 'rejected', 'revision_required'));
+END $$;
+
+-- 18b. plagiarism_submission_urls (STRICT ADMIN-ONLY; NEVER EXPOSED TO STUDENTS OR REALTIME)
+CREATE TABLE IF NOT EXISTS public.plagiarism_submission_urls (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  plagiarism_check_id UUID NOT NULL REFERENCES public.plagiarism_checks(id) ON DELETE CASCADE,
+  thesis_id UUID NOT NULL REFERENCES public.thesis_submissions(id) ON DELETE CASCADE,
+  student_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  document_url TEXT NOT NULL CHECK (document_url ~* '^https?://[^\s]+$'),
+  version_number INTEGER NOT NULL DEFAULT 1,
+  is_latest BOOLEAN NOT NULL DEFAULT TRUE,
+  submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_plag_urls_check ON public.plagiarism_submission_urls(plagiarism_check_id, version_number DESC);
+CREATE INDEX IF NOT EXISTS idx_plag_urls_thesis ON public.plagiarism_submission_urls(thesis_id);
+
+-- 18c. plagiarism_internal_reviews (STRICT ADMIN-ONLY DRAFT REVIEW BEFORE PUBLISH; NEVER IN REALTIME)
+CREATE TABLE IF NOT EXISTS public.plagiarism_internal_reviews (
+  plagiarism_check_id UUID PRIMARY KEY REFERENCES public.plagiarism_checks(id) ON DELETE CASCADE,
+  draft_similarity_percent NUMERIC(5,2) CHECK (draft_similarity_percent BETWEEN 0 AND 100),
+  draft_reviewer_notes TEXT,
+  draft_recommendation TEXT,
+  checked_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  checked_by_name TEXT,
+  checked_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 18d. plagiarism_status_logs (Audit history; students only read public entries without raw URLs)
+CREATE TABLE IF NOT EXISTS public.plagiarism_status_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  plagiarism_check_id UUID NOT NULL REFERENCES public.plagiarism_checks(id) ON DELETE CASCADE,
+  thesis_id UUID NOT NULL REFERENCES public.thesis_submissions(id) ON DELETE CASCADE,
+  student_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  previous_status TEXT,
+  new_status TEXT NOT NULL,
+  actor_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  actor_name TEXT,
+  actor_role TEXT,
+  notes TEXT,
+  is_public BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_plag_logs_check ON public.plagiarism_status_logs(plagiarism_check_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_plag_logs_student ON public.plagiarism_status_logs(student_id, created_at DESC);
 
 -- 19. graduation_records (Yudisium)
 CREATE TABLE IF NOT EXISTS public.graduation_records (
@@ -4620,7 +4697,7 @@ CREATE TRIGGER trg_notify_superadmin_revisions
   AFTER INSERT OR UPDATE ON public.thesis_revisions
   FOR EACH ROW EXECUTE FUNCTION public.trg_fn_notify_superadmin_revisions();
 
--- Trigger 10: plagiarism_checks -> Superadmin
+-- Trigger 10: plagiarism_checks -> Superadmin (URL-only safe messages; NEVER include raw URLs)
 CREATE OR REPLACE FUNCTION public.trg_fn_notify_superadmin_plagiarism()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -4629,24 +4706,42 @@ SET search_path = public
 AS $$
 DECLARE
   v_student public.profiles%ROWTYPE;
+  v_status_label TEXT;
 BEGIN
   SELECT * INTO v_student FROM public.profiles WHERE id = NEW.student_id;
 
-  IF NEW.status = 'pending_verification' AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM 'pending_verification' OR NEW.document_id IS DISTINCT FROM OLD.document_id) THEN
+  v_status_label := CASE NEW.status
+    WHEN 'pending_verification' THEN 'Menunggu Verifikasi Admin'
+    WHEN 'under_verification' THEN 'Sedang Diverifikasi'
+    WHEN 'revision_required' THEN 'Perlu Perbaikan URL'
+    WHEN 'rejected' THEN 'Ditolak'
+    WHEN 'approved' THEN 'Selesai Diverifikasi'
+    ELSE 'Belum Mengirim URL'
+  END;
+
+  IF NEW.status = 'pending_verification' AND (
+    TG_OP = 'INSERT'
+    OR OLD.status IS DISTINCT FROM 'pending_verification'
+    OR NEW.url_version IS DISTINCT FROM OLD.url_version
+  ) THEN
     PERFORM public.notify_superadmins(
       NEW.student_id, v_student.full_name, 'student', 'mahasiswa',
-      'Pengajuan Verifikasi Cek Plagiasi',
-      format('%s (%s) mengunggah hasil cek plagiasi untuk verifikasi.', COALESCE(v_student.full_name, 'Mahasiswa'), COALESCE(v_student.nim_nip, '-')),
+      'Pengajuan URL Verifikasi Plagiasi',
+      format('%s (%s) mengirim URL dokumen tugas akhir untuk verifikasi plagiasi (versi #%s). Buka menu Verifikasi Plagiasi untuk memeriksa.',
+        COALESCE(v_student.full_name, 'Mahasiswa'),
+        COALESCE(v_student.nim_nip, '-'),
+        GREATEST(COALESCE(NEW.url_version, 1), 1)
+      ),
       'plagiarism', 'plagiarism_checks', NEW.id, 'admin-plagiarism'
     );
-  ELSIF TG_OP = 'UPDATE' AND NEW.status IS DISTINCT FROM OLD.status AND NEW.status IN ('approved', 'rejected', 'revision_required') THEN
+  ELSIF TG_OP = 'UPDATE' AND NEW.status IS DISTINCT FROM OLD.status AND NEW.status IN ('under_verification', 'approved', 'rejected', 'revision_required') THEN
     PERFORM public.notify_superadmins(
       COALESCE(NEW.verified_by, NEW.student_id),
       COALESCE((SELECT full_name FROM public.profiles WHERE id = NEW.verified_by), v_student.full_name),
-      COALESCE((SELECT role_code FROM public.profiles WHERE id = NEW.verified_by), 'student'),
-      'mahasiswa',
-      'Status Cek Plagiasi: ' || UPPER(REPLACE(NEW.status, '_', ' ')),
-      format('Hasil cek plagiasi %s berstatus %s.', COALESCE(v_student.full_name, 'Mahasiswa'), REPLACE(NEW.status, '_', ' ')),
+      COALESCE((SELECT role_code FROM public.profiles WHERE id = NEW.verified_by), 'program_admin'),
+      'sistem',
+      'Status Verifikasi Plagiasi: ' || v_status_label,
+      format('Status verifikasi plagiasi %s diperbarui menjadi %s.', COALESCE(v_student.full_name, 'Mahasiswa'), v_status_label),
       'plagiarism', 'plagiarism_checks', NEW.id, 'admin-plagiarism'
     );
   END IF;
@@ -5101,7 +5196,7 @@ CREATE POLICY "thesis_revision_logs_select" ON public.thesis_revision_logs FOR S
   OR public.is_assigned_examiner(thesis_id)
 );
 
--- Plagiarism Checks RLS
+-- Plagiarism Checks RLS (No raw URL stored here; writes only by Admin or SECURITY DEFINER RPC)
 DROP POLICY IF EXISTS "plagiarism_select" ON public.plagiarism_checks;
 CREATE POLICY "plagiarism_select" ON public.plagiarism_checks FOR SELECT USING (
   student_id = auth.uid()
@@ -5111,13 +5206,49 @@ CREATE POLICY "plagiarism_select" ON public.plagiarism_checks FOR SELECT USING (
 
 DROP POLICY IF EXISTS "plagiarism_insert_student" ON public.plagiarism_checks;
 CREATE POLICY "plagiarism_insert_student" ON public.plagiarism_checks FOR INSERT WITH CHECK (
-  student_id = auth.uid() OR public.is_program_admin()
+  public.is_program_admin()
 );
 
 DROP POLICY IF EXISTS "plagiarism_update" ON public.plagiarism_checks;
 CREATE POLICY "plagiarism_update" ON public.plagiarism_checks FOR UPDATE USING (
-  (student_id = auth.uid() AND status IN ('not_submitted', 'revision_required', 'rejected'))
-  OR public.is_program_admin()
+  public.is_program_admin()
+) WITH CHECK (
+  public.is_program_admin()
+);
+
+DROP POLICY IF EXISTS "plagiarism_delete_admin" ON public.plagiarism_checks;
+CREATE POLICY "plagiarism_delete_admin" ON public.plagiarism_checks FOR DELETE USING (
+  public.is_program_admin()
+);
+
+-- STRICT ADMIN-ONLY RLS for raw plagiarism submission URLs (students NEVER SELECT/INSERT/UPDATE directly)
+ALTER TABLE public.plagiarism_submission_urls ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "plag_urls_admin_only" ON public.plagiarism_submission_urls;
+CREATE POLICY "plag_urls_admin_only" ON public.plagiarism_submission_urls FOR ALL
+  USING (public.is_program_admin())
+  WITH CHECK (public.is_program_admin());
+
+-- STRICT ADMIN-ONLY RLS for draft plagiarism internal reviews (prevents leaking unpublished results)
+ALTER TABLE public.plagiarism_internal_reviews ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "plag_internal_reviews_admin_only" ON public.plagiarism_internal_reviews;
+CREATE POLICY "plag_internal_reviews_admin_only" ON public.plagiarism_internal_reviews FOR ALL
+  USING (public.is_program_admin())
+  WITH CHECK (public.is_program_admin());
+
+-- Plagiarism Status Logs RLS (append-only via RPC; students only see own public entries)
+ALTER TABLE public.plagiarism_status_logs ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "plag_logs_select" ON public.plagiarism_status_logs;
+CREATE POLICY "plag_logs_select" ON public.plagiarism_status_logs FOR SELECT USING (
+  public.is_program_admin()
+  OR (student_id = auth.uid() AND is_public = TRUE)
+);
+
+DROP POLICY IF EXISTS "plag_logs_insert_admin" ON public.plagiarism_status_logs;
+CREATE POLICY "plag_logs_insert_admin" ON public.plagiarism_status_logs FOR INSERT WITH CHECK (
+  public.is_program_admin()
 );
 
 -- Graduation / Yudisium RLS
@@ -5338,7 +5469,15 @@ TO authenticated;
 GRANT SELECT, INSERT ON public.activity_logs TO authenticated;
 GRANT SELECT ON public.defense_checklist_logs TO authenticated;
 GRANT SELECT ON public.thesis_revision_logs TO authenticated;
+GRANT SELECT ON public.plagiarism_status_logs TO authenticated;
 GRANT SELECT ON public.decree_number_sequences TO authenticated;
+
+-- Intentionally DO NOT grant direct student access to plagiarism_submission_urls or plagiarism_internal_reviews
+-- (Access goes exclusively through admin-guarded RLS & SECURITY DEFINER RPCs)
+REVOKE ALL ON public.plagiarism_submission_urls FROM anon, PUBLIC;
+REVOKE ALL ON public.plagiarism_internal_reviews FROM anon, PUBLIC;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.plagiarism_submission_urls TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.plagiarism_internal_reviews TO authenticated;
 
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated, service_role;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
@@ -5564,9 +5703,10 @@ INSERT INTO public.submission_requirements (program_id, stage, title, descriptio
 SELECT NULL, 'title_submission', 'Minimum IPK', 'Memenuhi batas minimal Indeks Prestasi Kumulatif (IPK).', 'academic', 'min_gpa', '2.75', TRUE, 3
 WHERE NOT EXISTS (SELECT 1 FROM public.submission_requirements WHERE stage = 'title_submission' AND rule_key = 'min_gpa');
 
-INSERT INTO public.submission_requirements (program_id, stage, title, description, requirement_type, rule_key, rule_value, is_required, sort_order)
-SELECT NULL, 'title_submission', 'Lulus Mata Kuliah Metodologi Penelitian', 'Telah menyelesaikan mata kuliah wajib Metodologi Penelitian.', 'academic', 'mandatory_course', 'Metodologi Penelitian', TRUE, 4
-WHERE NOT EXISTS (SELECT 1 FROM public.submission_requirements WHERE stage = 'title_submission' AND rule_key = 'mandatory_course');
+-- Remove 'Lulus Mata Kuliah Metodologi Penelitian' requirement permanently
+DELETE FROM public.submission_requirements
+WHERE LOWER(TRIM(title)) = 'lulus mata kuliah metodologi penelitian'
+   OR (stage = 'title_submission' AND rule_key = 'mandatory_course' AND LOWER(TRIM(COALESCE(rule_value, ''))) = 'metodologi penelitian');
 
 -- Deactivate deprecated seminar_proposal requirements cleanly with explicit WHERE
 UPDATE public.submission_requirements
@@ -5584,3 +5724,1024 @@ WHERE NOT EXISTS (SELECT 1 FROM public.submission_requirements WHERE stage = 'de
 INSERT INTO public.submission_requirements (program_id, stage, title, description, requirement_type, rule_key, rule_value, is_required, sort_order)
 SELECT NULL, 'defense_registration', 'Persetujuan Pembimbing', 'Dosen Pembimbing 1 dan Pembimbing 2 telah memberikan persetujuan sidang.', 'academic', 'supervisor_approval', 'true', TRUE, 3
 WHERE NOT EXISTS (SELECT 1 FROM public.submission_requirements WHERE stage = 'defense_registration' AND rule_key = 'supervisor_approval');
+
+-- ============================================================================
+-- SECTION 10: URL-ONLY PLAGIARISM VERIFICATION RPCs (STRICT ZERO-URL-LEAK)
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.submit_plagiarism_url(
+  p_thesis_id UUID,
+  p_document_url TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_thesis public.thesis_submissions%ROWTYPE;
+  v_student public.profiles%ROWTYPE;
+  v_program public.programs%ROWTYPE;
+  v_existing public.plagiarism_checks%ROWTYPE;
+  v_clean_url TEXT := TRIM(COALESCE(p_document_url, ''));
+  v_max_pct NUMERIC(5,2) := 25.00;
+  v_next_ver INTEGER := 1;
+  v_check_id UUID;
+  v_prev_status TEXT := 'not_submitted';
+  v_now TIMESTAMPTZ := NOW();
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Autentikasi diperlukan untuk mengirim URL dokumen.';
+  END IF;
+
+  IF v_clean_url = '' OR LENGTH(v_clean_url) > 2048 THEN
+    RAISE EXCEPTION 'URL dokumen wajib diisi dan tidak boleh melebihi 2048 karakter.';
+  END IF;
+
+  IF v_clean_url !~* '^https?://[a-z0-9.-]+(:[0-9]+)?([/?#][^\s]*)?$' THEN
+    RAISE EXCEPTION 'Format URL tidak valid. Gunakan URL lengkap yang diawali http:// atau https:// tanpa spasi.';
+  END IF;
+
+  IF v_clean_url ~* '^(javascript|data|file|vbscript|blob):' THEN
+    RAISE EXCEPTION 'Skema URL tidak diizinkan demi keamanan.';
+  END IF;
+
+  IF v_clean_url ~* '^https?://[^/]*@' THEN
+    RAISE EXCEPTION 'URL tidak boleh menyertakan kredensial login.';
+  END IF;
+
+  SELECT * INTO v_thesis
+  FROM public.thesis_submissions ts
+  WHERE ts.id = p_thesis_id
+  LIMIT 1;
+
+  IF v_thesis.id IS NULL THEN
+    RAISE EXCEPTION 'Data tugas akhir tidak ditemukan.';
+  END IF;
+
+  IF v_thesis.student_id <> v_uid THEN
+    RAISE EXCEPTION 'Anda tidak memiliki hak akses untuk mengirim URL pada tugas akhir ini.';
+  END IF;
+
+  SELECT * INTO v_student FROM public.profiles p WHERE p.id = v_uid LIMIT 1;
+  IF v_thesis.program_id IS NOT NULL THEN
+    SELECT * INTO v_program FROM public.programs pr WHERE pr.id = v_thesis.program_id LIMIT 1;
+  END IF;
+
+  v_max_pct := COALESCE(
+    v_program.max_plagiarism_pct,
+    (SELECT ss.default_max_plagiarism_pct FROM public.system_settings ss LIMIT 1),
+    25.00
+  );
+
+  SELECT * INTO v_existing
+  FROM public.plagiarism_checks pc
+  WHERE pc.thesis_id = p_thesis_id
+  ORDER BY pc.created_at DESC
+  LIMIT 1;
+
+  IF v_existing.id IS NOT NULL THEN
+    IF v_existing.status IN ('pending_verification', 'under_verification', 'approved') THEN
+      RAISE EXCEPTION 'Pengajuan URL sedang diproses atau sudah selesai diverifikasi. Tunggu hingga Admin meminta revisi URL jika perlu mengirim ulang.';
+    END IF;
+
+    v_check_id := v_existing.id;
+    v_prev_status := v_existing.status;
+    v_next_ver := COALESCE(v_existing.url_version, 0) + 1;
+
+    -- Reset published snapshot cleanly when student submits a revised URL
+    UPDATE public.plagiarism_checks
+    SET
+      submission_mode = 'url',
+      has_submitted_url = TRUE,
+      url_received_at = v_now,
+      url_version = v_next_ver,
+      max_allowed_percent = v_max_pct,
+      tool_used = 'URL Verification (Admin Review)',
+      status = 'pending_verification',
+      similarity_percent = NULL,
+      reviewer_notes = NULL,
+      recommendation = NULL,
+      checked_by_name = NULL,
+      verified_by = NULL,
+      verified_at = NULL,
+      is_result_published = FALSE,
+      published_at = NULL,
+      published_by = NULL,
+      submitted_at = v_now,
+      updated_at = v_now
+    WHERE id = v_check_id;
+  ELSE
+    INSERT INTO public.plagiarism_checks (
+      thesis_id, student_id, max_allowed_percent, tool_used,
+      submission_mode, has_submitted_url, url_received_at, url_version,
+      status, submitted_at, is_result_published
+    ) VALUES (
+      p_thesis_id, v_uid, v_max_pct, 'URL Verification (Admin Review)',
+      'url', TRUE, v_now, 1,
+      'pending_verification', v_now, FALSE
+    )
+    RETURNING id INTO v_check_id;
+    v_next_ver := 1;
+  END IF;
+
+  -- Mark previous URL versions as non-latest and save new URL into Admin-only table
+  UPDATE public.plagiarism_submission_urls
+  SET is_latest = FALSE
+  WHERE plagiarism_check_id = v_check_id
+    AND is_latest = TRUE;
+
+  INSERT INTO public.plagiarism_submission_urls (
+    plagiarism_check_id, thesis_id, student_id, document_url, version_number, is_latest, submitted_at
+  ) VALUES (
+    v_check_id, p_thesis_id, v_uid, v_clean_url, v_next_ver, TRUE, v_now
+  );
+
+  -- Audit log (NO raw URL)
+  INSERT INTO public.plagiarism_status_logs (
+    plagiarism_check_id, thesis_id, student_id, previous_status, new_status,
+    actor_id, actor_name, actor_role, notes, is_public, created_at
+  ) VALUES (
+    v_check_id, p_thesis_id, v_uid, v_prev_status, 'pending_verification',
+    v_uid, COALESCE(v_student.full_name, 'Mahasiswa'), 'student',
+    CASE WHEN v_next_ver > 1 THEN format('Mahasiswa mengirim pembaruan URL dokumen (pengiriman #%s).', v_next_ver)
+         ELSE 'URL dokumen telah diterima oleh sistem dan menunggu verifikasi Admin.' END,
+    TRUE, v_now
+  );
+
+  -- Safe notification to student (NO raw URL)
+  INSERT INTO public.notifications (
+    user_id, title, message, category, entity_type, entity_id,
+    actor_id, actor_name, actor_role, source_category, target_page
+  ) VALUES (
+    v_uid,
+    'URL Verifikasi Plagiasi Diterima',
+    'URL dokumen tugas akhir Anda telah berhasil diterima oleh Admin dan menunggu proses verifikasi. Demi keamanan, tautan asli disembunyikan dari tampilan mahasiswa.',
+    'plagiarism', 'plagiarism_checks', v_check_id,
+    v_uid, COALESCE(v_student.full_name, 'Mahasiswa'), 'student', 'sistem', 'plagiarism'
+  );
+
+  -- Safe notification to program admins (NO raw URL)
+  INSERT INTO public.notifications (
+    user_id, title, message, category, entity_type, entity_id,
+    actor_id, actor_name, actor_role, source_category, target_page
+  )
+  SELECT
+    p.id,
+    'Pengajuan URL Verifikasi Plagiasi Baru',
+    format('%s (%s) mengirim URL dokumen untuk verifikasi plagiasi. Silakan buka menu Verifikasi Plagiasi.',
+      COALESCE(v_student.full_name, 'Mahasiswa'),
+      COALESCE(v_student.nim_nip, '-')
+    ),
+    'plagiarism', 'plagiarism_checks', v_check_id,
+    v_uid, COALESCE(v_student.full_name, 'Mahasiswa'), 'student', 'mahasiswa', 'admin-plagiarism'
+  FROM public.profiles p
+  WHERE p.role_code = 'program_admin'
+    AND (v_thesis.program_id IS NULL OR p.program_id = v_thesis.program_id OR p.program_id IS NULL);
+
+  -- Return ONLY safe confirmation metadata (NEVER echo document_url)
+  RETURN jsonb_build_object(
+    'id', v_check_id,
+    'status', 'pending_verification',
+    'has_submitted_url', TRUE,
+    'url_received_at', v_now,
+    'url_version', v_next_ver,
+    'is_result_published', FALSE
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.submit_plagiarism_url(UUID, TEXT) TO authenticated;
+
+-- Student-safe status & published result reader (ZERO URL leakage, ZERO unpublished drafts)
+CREATE OR REPLACE FUNCTION public.get_my_plagiarism_status(p_thesis_id UUID)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_thesis public.thesis_submissions%ROWTYPE;
+  v_rec public.plagiarism_checks%ROWTYPE;
+  v_logs JSONB := '[]'::jsonb;
+  v_is_pub BOOLEAN := FALSE;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Autentikasi diperlukan.';
+  END IF;
+
+  SELECT * INTO v_thesis FROM public.thesis_submissions ts WHERE ts.id = p_thesis_id LIMIT 1;
+  IF v_thesis.id IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  IF v_thesis.student_id <> v_uid AND NOT public.is_program_admin() AND NOT public.is_assigned_supervisor(p_thesis_id) THEN
+    RAISE EXCEPTION 'Akses ditolak.';
+  END IF;
+
+  SELECT * INTO v_rec
+  FROM public.plagiarism_checks pc
+  WHERE pc.thesis_id = p_thesis_id
+  ORDER BY pc.created_at DESC
+  LIMIT 1;
+
+  IF v_rec.id IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT COALESCE(jsonb_agg(
+    jsonb_build_object(
+      'id', l.id,
+      'previous_status', l.previous_status,
+      'new_status', l.new_status,
+      'notes', l.notes,
+      'actor_role', l.actor_role,
+      'created_at', l.created_at
+    ) ORDER BY l.created_at DESC
+  ), '[]'::jsonb)
+  INTO v_logs
+  FROM public.plagiarism_status_logs l
+  WHERE l.plagiarism_check_id = v_rec.id
+    AND l.is_public = TRUE;
+
+  v_is_pub := COALESCE(v_rec.is_result_published, FALSE);
+
+  RETURN jsonb_build_object(
+    'id', v_rec.id,
+    'thesis_id', v_rec.thesis_id,
+    'student_id', v_rec.student_id,
+    'submission_mode', COALESCE(v_rec.submission_mode, 'url'),
+    'has_submitted_url', COALESCE(v_rec.has_submitted_url, v_rec.status <> 'not_submitted'),
+    'url_received_at', COALESCE(v_rec.url_received_at, v_rec.submitted_at),
+    'url_version', COALESCE(v_rec.url_version, CASE WHEN v_rec.status <> 'not_submitted' THEN 1 ELSE 0 END),
+    'max_allowed_percent', v_rec.max_allowed_percent,
+    'status', v_rec.status,
+    'is_result_published', v_is_pub,
+    'published_at', CASE WHEN v_is_pub THEN v_rec.published_at ELSE NULL END,
+    'similarity_percent', CASE WHEN v_is_pub THEN v_rec.similarity_percent ELSE NULL END,
+    'reviewer_notes', CASE WHEN v_is_pub THEN v_rec.reviewer_notes ELSE NULL END,
+    'recommendation', CASE WHEN v_is_pub THEN v_rec.recommendation ELSE NULL END,
+    'checked_by_name', CASE WHEN v_is_pub THEN v_rec.checked_by_name ELSE NULL END,
+    'verified_at', CASE WHEN v_is_pub THEN v_rec.verified_at ELSE NULL END,
+    'submitted_at', v_rec.submitted_at,
+    'created_at', v_rec.created_at,
+    'updated_at', v_rec.updated_at,
+    'history', v_logs
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.get_my_plagiarism_status(UUID) TO authenticated;
+
+-- Admin-only listing with latest URL & draft review
+CREATE OR REPLACE FUNCTION public.admin_list_plagiarism_submissions()
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_result JSONB := '[]'::jsonb;
+BEGIN
+  IF NOT public.is_program_admin() THEN
+    RAISE EXCEPTION 'Akses khusus Administrator Program Studi / Super Admin.';
+  END IF;
+
+  SELECT COALESCE(jsonb_agg(row_json ORDER BY row_sort DESC), '[]'::jsonb)
+  INTO v_result
+  FROM (
+    SELECT
+      COALESCE(pc.submitted_at, pc.created_at) AS row_sort,
+      jsonb_build_object(
+        'id', pc.id,
+        'thesis_id', pc.thesis_id,
+        'student_id', pc.student_id,
+        'student_name', p.full_name,
+        'student_nim', p.nim_nip,
+        'program_name', pr.name,
+        'thesis_title', ts.title,
+        'submission_mode', COALESCE(pc.submission_mode, 'url'),
+        'has_submitted_url', COALESCE(pc.has_submitted_url, u.id IS NOT NULL),
+        'document_url', u.document_url,
+        'url_version', COALESCE(pc.url_version, 0),
+        'url_received_at', COALESCE(pc.url_received_at, u.submitted_at, pc.submitted_at),
+        'url_history_count', (SELECT COUNT(*)::INTEGER FROM public.plagiarism_submission_urls hu WHERE hu.plagiarism_check_id = pc.id),
+        'max_allowed_percent', pc.max_allowed_percent,
+        'status', pc.status,
+        'is_result_published', COALESCE(pc.is_result_published, FALSE),
+        'published_at', pc.published_at,
+        'similarity_percent', COALESCE(ir.draft_similarity_percent, pc.similarity_percent),
+        'reviewer_notes', COALESCE(ir.draft_reviewer_notes, pc.reviewer_notes),
+        'recommendation', COALESCE(ir.draft_recommendation, pc.recommendation),
+        'checked_by_name', COALESCE(ir.checked_by_name, pc.checked_by_name),
+        'verified_at', COALESCE(ir.checked_at, pc.verified_at),
+        'submitted_at', pc.submitted_at,
+        'created_at', pc.created_at
+      ) AS row_json
+    FROM public.plagiarism_checks pc
+    LEFT JOIN public.profiles p ON p.id = pc.student_id
+    LEFT JOIN public.thesis_submissions ts ON ts.id = pc.thesis_id
+    LEFT JOIN public.programs pr ON pr.id = COALESCE(ts.program_id, p.program_id)
+    LEFT JOIN LATERAL (
+      SELECT su.id, su.document_url, su.submitted_at
+      FROM public.plagiarism_submission_urls su
+      WHERE su.plagiarism_check_id = pc.id
+      ORDER BY su.is_latest DESC, su.version_number DESC
+      LIMIT 1
+    ) u ON TRUE
+    LEFT JOIN public.plagiarism_internal_reviews ir ON ir.plagiarism_check_id = pc.id
+  ) sub;
+
+  RETURN v_result;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.admin_list_plagiarism_submissions() TO authenticated;
+
+-- Admin-only URL revision history
+CREATE OR REPLACE FUNCTION public.admin_get_plagiarism_url_history(p_plagiarism_check_id UUID)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_urls JSONB := '[]'::jsonb;
+  v_logs JSONB := '[]'::jsonb;
+BEGIN
+  IF NOT public.is_program_admin() THEN
+    RAISE EXCEPTION 'Akses khusus Administrator Program Studi / Super Admin.';
+  END IF;
+
+  SELECT COALESCE(jsonb_agg(
+    jsonb_build_object(
+      'id', su.id,
+      'document_url', su.document_url,
+      'version_number', su.version_number,
+      'is_latest', su.is_latest,
+      'submitted_at', su.submitted_at
+    ) ORDER BY su.version_number DESC
+  ), '[]'::jsonb)
+  INTO v_urls
+  FROM public.plagiarism_submission_urls su
+  WHERE su.plagiarism_check_id = p_plagiarism_check_id;
+
+  SELECT COALESCE(jsonb_agg(
+    jsonb_build_object(
+      'id', l.id,
+      'previous_status', l.previous_status,
+      'new_status', l.new_status,
+      'actor_name', l.actor_name,
+      'actor_role', l.actor_role,
+      'notes', l.notes,
+      'is_public', l.is_public,
+      'created_at', l.created_at
+    ) ORDER BY l.created_at DESC
+  ), '[]'::jsonb)
+  INTO v_logs
+  FROM public.plagiarism_status_logs l
+  WHERE l.plagiarism_check_id = p_plagiarism_check_id;
+
+  RETURN jsonb_build_object('urls', v_urls, 'logs', v_logs);
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.admin_get_plagiarism_url_history(UUID) TO authenticated;
+
+-- Admin-only plagiarism verification update + optional publish to student
+CREATE OR REPLACE FUNCTION public.admin_update_plagiarism_verification(
+  p_plagiarism_check_id UUID,
+  p_status TEXT,
+  p_similarity_percent NUMERIC DEFAULT NULL,
+  p_reviewer_notes TEXT DEFAULT NULL,
+  p_recommendation TEXT DEFAULT NULL,
+  p_publish BOOLEAN DEFAULT FALSE
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_admin public.profiles%ROWTYPE;
+  v_rec public.plagiarism_checks%ROWTYPE;
+  v_now TIMESTAMPTZ := NOW();
+  v_clean_notes TEXT := NULLIF(TRIM(COALESCE(p_reviewer_notes, '')), '');
+  v_clean_reco TEXT := NULLIF(TRIM(COALESCE(p_recommendation, '')), '');
+  v_status_label TEXT;
+  v_should_publish BOOLEAN := COALESCE(p_publish, FALSE);
+  v_log_notes TEXT;
+BEGIN
+  IF NOT public.is_program_admin() THEN
+    RAISE EXCEPTION 'Akses khusus Administrator Program Studi / Super Admin.';
+  END IF;
+
+  IF p_status NOT IN ('pending_verification', 'under_verification', 'revision_required', 'rejected', 'approved') THEN
+    RAISE EXCEPTION 'Status verifikasi plagiasi tidak valid.';
+  END IF;
+
+  IF p_similarity_percent IS NOT NULL AND (p_similarity_percent < 0 OR p_similarity_percent > 100) THEN
+    RAISE EXCEPTION 'Persentase kemiripan harus berada di antara 0 dan 100.';
+  END IF;
+
+  SELECT * INTO v_admin FROM public.profiles p WHERE p.id = v_uid LIMIT 1;
+  SELECT * INTO v_rec FROM public.plagiarism_checks pc WHERE pc.id = p_plagiarism_check_id LIMIT 1;
+
+  IF v_rec.id IS NULL THEN
+    RAISE EXCEPTION 'Data pengajuan verifikasi plagiasi tidak ditemukan.';
+  END IF;
+
+  IF p_status = 'approved' AND p_similarity_percent IS NOT NULL AND p_similarity_percent > v_rec.max_allowed_percent THEN
+    RAISE EXCEPTION 'Persentase kemiripan (% persen) melebihi batas maksimal program studi (% persen).', p_similarity_percent, v_rec.max_allowed_percent;
+  END IF;
+
+  -- Save draft/working review inside Admin-only table so unpublished results never leak
+  INSERT INTO public.plagiarism_internal_reviews (
+    plagiarism_check_id, draft_similarity_percent, draft_reviewer_notes, draft_recommendation,
+    checked_by, checked_by_name, checked_at, updated_at
+  ) VALUES (
+    v_rec.id, p_similarity_percent, v_clean_notes, v_clean_reco,
+    v_uid, COALESCE(v_admin.full_name, 'Administrator'), v_now, v_now
+  )
+  ON CONFLICT (plagiarism_check_id) DO UPDATE SET
+    draft_similarity_percent = EXCLUDED.draft_similarity_percent,
+    draft_reviewer_notes = EXCLUDED.draft_reviewer_notes,
+    draft_recommendation = EXCLUDED.draft_recommendation,
+    checked_by = EXCLUDED.checked_by,
+    checked_by_name = EXCLUDED.checked_by_name,
+    checked_at = EXCLUDED.checked_at,
+    updated_at = EXCLUDED.updated_at;
+
+  -- Revision required & rejected notifications MUST communicate status/reason when published or directly actionable
+  IF p_status IN ('revision_required', 'rejected') THEN
+    v_should_publish := TRUE;
+  END IF;
+
+  IF v_should_publish THEN
+    UPDATE public.plagiarism_checks
+    SET
+      status = p_status,
+      similarity_percent = p_similarity_percent,
+      reviewer_notes = v_clean_notes,
+      recommendation = v_clean_reco,
+      checked_by_name = COALESCE(v_admin.full_name, 'Administrator'),
+      verified_by = v_uid,
+      verified_at = v_now,
+      is_result_published = TRUE,
+      published_at = v_now,
+      published_by = v_uid,
+      updated_at = v_now
+    WHERE id = v_rec.id;
+  ELSE
+    UPDATE public.plagiarism_checks
+    SET
+      status = p_status,
+      verified_by = v_uid,
+      is_result_published = FALSE,
+      published_at = NULL,
+      published_by = NULL,
+      similarity_percent = NULL,
+      reviewer_notes = NULL,
+      recommendation = NULL,
+      checked_by_name = NULL,
+      verified_at = NULL,
+      updated_at = v_now
+    WHERE id = v_rec.id;
+  END IF;
+
+  v_status_label := CASE p_status
+    WHEN 'under_verification' THEN 'Sedang Diverifikasi'
+    WHEN 'revision_required' THEN 'Perlu Perbaikan URL'
+    WHEN 'rejected' THEN 'Ditolak'
+    WHEN 'approved' THEN 'Selesai Diverifikasi'
+    ELSE 'Menunggu Verifikasi Admin'
+  END;
+
+  v_log_notes := CASE
+    WHEN v_should_publish THEN COALESCE(v_clean_notes, format('Status diperbarui menjadi %s dan hasil dipublikasikan kepada mahasiswa.', v_status_label))
+    ELSE format('Status diperbarui menjadi %s (hasil pemeriksaan belum dipublikasikan).', v_status_label)
+  END;
+
+  INSERT INTO public.plagiarism_status_logs (
+    plagiarism_check_id, thesis_id, student_id, previous_status, new_status,
+    actor_id, actor_name, actor_role, notes, is_public, created_at
+  ) VALUES (
+    v_rec.id, v_rec.thesis_id, v_rec.student_id, v_rec.status, p_status,
+    v_uid, COALESCE(v_admin.full_name, 'Administrator'), COALESCE(v_admin.role_code, 'program_admin'),
+    v_log_notes,
+    TRUE,
+    v_now
+  );
+
+  -- Send SAFE notification to student (ZERO raw URL, ZERO unpublished percentage)
+  INSERT INTO public.notifications (
+    user_id, title, message, category, entity_type, entity_id,
+    actor_id, actor_name, actor_role, source_category, target_page
+  ) VALUES (
+    v_rec.student_id,
+    format('Status Verifikasi Plagiasi: %s', v_status_label),
+    CASE
+      WHEN p_status = 'under_verification' THEN 'Pengajuan verifikasi plagiasi Anda saat ini sedang dalam proses pemeriksaan oleh Admin.'
+      WHEN p_status = 'revision_required' THEN format('Admin meminta Anda memperbaiki dan mengirim ulang URL dokumen tugas akhir. %s', COALESCE('Catatan: ' || v_clean_notes, ''))
+      WHEN p_status = 'rejected' THEN format('Pengajuan verifikasi plagiasi Anda ditolak. %s', COALESCE('Catatan: ' || v_clean_notes, 'Silakan periksa kembali kelengkapan dokumen Anda.'))
+      WHEN p_status = 'approved' AND v_should_publish THEN format('Hasil verifikasi plagiasi Anda telah selesai dan dipublikasikan%s. Silakan buka menu Verifikasi Plagiasi untuk melihat rincian hasil.',
+        CASE WHEN p_similarity_percent IS NOT NULL THEN format(' dengan kemiripan %s%%', p_similarity_percent) ELSE '' END)
+      ELSE 'Status verifikasi plagiasi Anda telah diperbarui oleh Admin.'
+    END,
+    'plagiarism', 'plagiarism_checks', v_rec.id,
+    v_uid, COALESCE(v_admin.full_name, 'Administrator'), COALESCE(v_admin.role_code, 'program_admin'), 'sistem', 'plagiarism'
+  );
+
+  RETURN jsonb_build_object(
+    'id', v_rec.id,
+    'status', p_status,
+    'is_result_published', v_should_publish,
+    'updated_at', v_now
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.admin_update_plagiarism_verification(UUID, TEXT, NUMERIC, TEXT, TEXT, BOOLEAN) TO authenticated;
+
+-- ============================================================================
+-- SECTION 11: LECTURER SUPERVISOR & EXAMINER QUOTA DIRECTORY RPCs
+-- ============================================================================
+
+-- Separate, accurate quota directory for Dosen Pembimbing ('supervisor') and Dosen Penguji ('examiner').
+-- Dual-role lecturers appear in BOTH lists with independently calculated active quotas.
+-- Excludes graduated students, replaced/completed supervision rows, cancelled exam schedules,
+-- and strictly excludes 'supervisor_1'/'supervisor_2' rows from examiner counts.
+CREATE OR REPLACE FUNCTION public.get_lecturer_quotas_by_role(p_category TEXT)
+RETURNS TABLE (
+  id UUID,
+  full_name TEXT,
+  title_prefix TEXT,
+  title_suffix TEXT,
+  nim_nip TEXT,
+  role_code TEXT,
+  program_id UUID,
+  program_name TEXT,
+  "position" TEXT,
+  research_field TEXT,
+  consultation_schedule TEXT,
+  max_quota INTEGER,
+  active_count INTEGER,
+  available_quota INTEGER,
+  quota_status TEXT,
+  history_count INTEGER,
+  has_dual_role BOOLEAN,
+  is_available BOOLEAN
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_cat TEXT := LOWER(TRIM(COALESCE(p_category, 'supervisor')));
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'Autentikasi diperlukan.';
+  END IF;
+
+  IF v_cat NOT IN ('supervisor', 'examiner') THEN
+    RAISE EXCEPTION 'Kategori kuota tidak valid. Gunakan supervisor atau examiner.';
+  END IF;
+
+  IF v_cat = 'supervisor' THEN
+    RETURN QUERY
+    WITH graduated_theses AS (
+      SELECT DISTINCT gr.thesis_id
+      FROM public.graduation_records gr
+      WHERE gr.status = 'graduated'
+    ),
+    sup_active AS (
+      SELECT
+        tsup.lecturer_id,
+        COUNT(DISTINCT tsup.thesis_id)::INTEGER AS cnt
+      FROM public.thesis_supervisors tsup
+      LEFT JOIN public.profiles stu ON stu.id = tsup.student_id
+      LEFT JOIN graduated_theses gt ON gt.thesis_id = tsup.thesis_id
+      WHERE tsup.status = 'active'
+        AND COALESCE(stu.academic_status, 'active') <> 'graduated'
+        AND gt.thesis_id IS NULL
+      GROUP BY tsup.lecturer_id
+    ),
+    sup_history AS (
+      SELECT
+        tsup.lecturer_id,
+        COUNT(*)::INTEGER AS cnt
+      FROM public.thesis_supervisors tsup
+      LEFT JOIN public.profiles stu ON stu.id = tsup.student_id
+      LEFT JOIN graduated_theses gt ON gt.thesis_id = tsup.thesis_id
+      WHERE tsup.status <> 'active'
+         OR COALESCE(stu.academic_status, 'active') = 'graduated'
+         OR gt.thesis_id IS NOT NULL
+      GROUP BY tsup.lecturer_id
+    ),
+    examiner_presence AS (
+      SELECT DISTINCT ea.lecturer_id
+      FROM public.examiner_assignments ea
+      WHERE ea.examiner_role IN ('chair', 'examiner_1', 'examiner_2')
+    ),
+    supervisor_presence AS (
+      SELECT DISTINCT tsup.lecturer_id
+      FROM public.thesis_supervisors tsup
+    )
+    SELECT
+      p.id,
+      p.full_name,
+      p.title_prefix,
+      p.title_suffix,
+      p.nim_nip,
+      p.role_code,
+      p.program_id,
+      prog.name AS program_name,
+      p."position",
+      p.research_field,
+      p.consultation_schedule,
+      COALESCE(p.max_supervisee_quota, 10)::INTEGER AS max_quota,
+      COALESCE(sa.cnt, 0)::INTEGER AS active_count,
+      GREATEST(0, COALESCE(p.max_supervisee_quota, 10) - COALESCE(sa.cnt, 0))::INTEGER AS available_quota,
+      CASE
+        WHEN COALESCE(p.max_supervisee_quota, 10) <= 0
+          OR COALESCE(sa.cnt, 0) >= COALESCE(p.max_supervisee_quota, 10) THEN 'full'
+        WHEN COALESCE(sa.cnt, 0)::NUMERIC / GREATEST(COALESCE(p.max_supervisee_quota, 10), 1)::NUMERIC >= 0.75 THEN 'almost_full'
+        ELSE 'available'
+      END AS quota_status,
+      COALESCE(sh.cnt, 0)::INTEGER AS history_count,
+      (p.role_code = 'examiner' OR ep.lecturer_id IS NOT NULL) AS has_dual_role,
+      (COALESCE(sa.cnt, 0) < COALESCE(p.max_supervisee_quota, 10)) AS is_available
+    FROM public.profiles p
+    LEFT JOIN public.programs prog ON prog.id = p.program_id
+    LEFT JOIN sup_active sa ON sa.lecturer_id = p.id
+    LEFT JOIN sup_history sh ON sh.lecturer_id = p.id
+    LEFT JOIN examiner_presence ep ON ep.lecturer_id = p.id
+    LEFT JOIN supervisor_presence sp ON sp.lecturer_id = p.id
+    WHERE p.is_active = TRUE
+      AND (
+        p.role_code = 'supervisor'
+        OR sp.lecturer_id IS NOT NULL
+      )
+    ORDER BY p.full_name ASC;
+  ELSE
+    RETURN QUERY
+    WITH graduated_theses AS (
+      SELECT DISTINCT gr.thesis_id
+      FROM public.graduation_records gr
+      WHERE gr.status = 'graduated'
+    ),
+    exam_active AS (
+      SELECT
+        ea.lecturer_id,
+        COUNT(DISTINCT ea.thesis_id)::INTEGER AS cnt
+      FROM public.examiner_assignments ea
+      JOIN public.exam_schedules es ON es.id = ea.schedule_id
+      LEFT JOIN public.profiles stu ON stu.id = es.student_id
+      LEFT JOIN graduated_theses gt ON gt.thesis_id = ea.thesis_id
+      WHERE ea.examiner_role IN ('chair', 'examiner_1', 'examiner_2')
+        AND es.status <> 'cancelled'
+        AND COALESCE(stu.academic_status, 'active') <> 'graduated'
+        AND gt.thesis_id IS NULL
+      GROUP BY ea.lecturer_id
+    ),
+    exam_history AS (
+      SELECT
+        ea.lecturer_id,
+        COUNT(*)::INTEGER AS cnt
+      FROM public.examiner_assignments ea
+      JOIN public.exam_schedules es ON es.id = ea.schedule_id
+      LEFT JOIN public.profiles stu ON stu.id = es.student_id
+      LEFT JOIN graduated_theses gt ON gt.thesis_id = ea.thesis_id
+      WHERE ea.examiner_role IN ('chair', 'examiner_1', 'examiner_2')
+        AND (
+          es.status = 'cancelled'
+          OR COALESCE(stu.academic_status, 'active') = 'graduated'
+          OR gt.thesis_id IS NOT NULL
+        )
+      GROUP BY ea.lecturer_id
+    ),
+    examiner_presence AS (
+      SELECT DISTINCT ea.lecturer_id
+      FROM public.examiner_assignments ea
+      WHERE ea.examiner_role IN ('chair', 'examiner_1', 'examiner_2')
+    ),
+    supervisor_presence AS (
+      SELECT DISTINCT tsup.lecturer_id
+      FROM public.thesis_supervisors tsup
+    )
+    SELECT
+      p.id,
+      p.full_name,
+      p.title_prefix,
+      p.title_suffix,
+      p.nim_nip,
+      p.role_code,
+      p.program_id,
+      prog.name AS program_name,
+      p."position",
+      p.research_field,
+      p.consultation_schedule,
+      COALESCE(p.max_examiner_quota, 10)::INTEGER AS max_quota,
+      COALESCE(ea.cnt, 0)::INTEGER AS active_count,
+      GREATEST(0, COALESCE(p.max_examiner_quota, 10) - COALESCE(ea.cnt, 0))::INTEGER AS available_quota,
+      CASE
+        WHEN COALESCE(p.max_examiner_quota, 10) <= 0
+          OR COALESCE(ea.cnt, 0) >= COALESCE(p.max_examiner_quota, 10) THEN 'full'
+        WHEN COALESCE(ea.cnt, 0)::NUMERIC / GREATEST(COALESCE(p.max_examiner_quota, 10), 1)::NUMERIC >= 0.75 THEN 'almost_full'
+        ELSE 'available'
+      END AS quota_status,
+      COALESCE(eh.cnt, 0)::INTEGER AS history_count,
+      (p.role_code = 'supervisor' OR sp.lecturer_id IS NOT NULL) AS has_dual_role,
+      (COALESCE(ea.cnt, 0) < COALESCE(p.max_examiner_quota, 10)) AS is_available
+    FROM public.profiles p
+    LEFT JOIN public.programs prog ON prog.id = p.program_id
+    LEFT JOIN exam_active ea ON ea.lecturer_id = p.id
+    LEFT JOIN exam_history eh ON eh.lecturer_id = p.id
+    LEFT JOIN examiner_presence ep ON ep.lecturer_id = p.id
+    LEFT JOIN supervisor_presence sp ON sp.lecturer_id = p.id
+    WHERE p.is_active = TRUE
+      AND (
+        p.role_code = 'examiner'
+        OR ep.lecturer_id IS NOT NULL
+      )
+    ORDER BY p.full_name ASC;
+  END IF;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.get_lecturer_quotas_by_role(TEXT) TO authenticated;
+
+-- Role-aware lecturer quota detail (respects student & cross-lecturer privacy)
+CREATE OR REPLACE FUNCTION public.get_lecturer_quota_detail(
+  p_lecturer_id UUID,
+  p_category TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_caller_role TEXT := public.current_user_role();
+  v_caller_prog UUID;
+  v_lec public.profiles%ROWTYPE;
+  v_prog_name TEXT;
+  v_cat TEXT := LOWER(TRIM(COALESCE(p_category, 'supervisor')));
+  v_can_view_full_students BOOLEAN := FALSE;
+  v_active_items JSONB := '[]'::jsonb;
+  v_history_items JSONB := '[]'::jsonb;
+  v_active_count INTEGER := 0;
+  v_max_quota INTEGER := 10;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Autentikasi diperlukan.';
+  END IF;
+
+  IF v_cat NOT IN ('supervisor', 'examiner') THEN
+    RAISE EXCEPTION 'Kategori kuota tidak valid.';
+  END IF;
+
+  SELECT * INTO v_lec FROM public.profiles p WHERE p.id = p_lecturer_id LIMIT 1;
+  IF v_lec.id IS NULL THEN
+    RAISE EXCEPTION 'Data dosen tidak ditemukan.';
+  END IF;
+
+  SELECT p.program_id INTO v_caller_prog FROM public.profiles p WHERE p.id = v_uid LIMIT 1;
+  SELECT pr.name INTO v_prog_name FROM public.programs pr WHERE pr.id = v_lec.program_id LIMIT 1;
+
+  v_can_view_full_students := (
+    v_caller_role = 'super_admin'
+    OR (v_caller_role = 'program_admin' AND (v_caller_prog IS NULL OR v_caller_prog = v_lec.program_id))
+    OR v_uid = p_lecturer_id
+  );
+
+  IF v_cat = 'supervisor' THEN
+    v_max_quota := COALESCE(v_lec.max_supervisee_quota, 10);
+
+    SELECT
+      COUNT(DISTINCT tsup.thesis_id)::INTEGER,
+      COALESCE(jsonb_agg(
+        jsonb_build_object(
+          'id', tsup.id,
+          'student_name', CASE
+            WHEN v_can_view_full_students OR tsup.student_id = v_uid THEN COALESCE(stu.full_name, 'Mahasiswa')
+            ELSE 'Mahasiswa Aktif (Privat)'
+          END,
+          'student_nim', CASE
+            WHEN v_can_view_full_students OR tsup.student_id = v_uid THEN stu.nim_nip
+            ELSE NULL
+          END,
+          'thesis_title', CASE
+            WHEN v_can_view_full_students OR tsup.student_id = v_uid THEN ts.title
+            ELSE COALESCE(ts.research_field, 'Tugas Akhir')
+          END,
+          'assignment_role', CASE WHEN tsup.supervisor_role = 'primary' THEN 'Pembimbing 1' ELSE 'Pembimbing 2' END,
+          'status', tsup.status,
+          'assignment_date', COALESCE(tsup.assigned_at, tsup.created_at),
+          'is_own', (tsup.student_id = v_uid)
+        ) ORDER BY tsup.assigned_at DESC
+      ), '[]'::jsonb)
+    INTO v_active_count, v_active_items
+    FROM public.thesis_supervisors tsup
+    LEFT JOIN public.profiles stu ON stu.id = tsup.student_id
+    LEFT JOIN public.thesis_submissions ts ON ts.id = tsup.thesis_id
+    LEFT JOIN public.graduation_records gr ON gr.thesis_id = tsup.thesis_id AND gr.status = 'graduated'
+    WHERE tsup.lecturer_id = p_lecturer_id
+      AND tsup.status = 'active'
+      AND COALESCE(stu.academic_status, 'active') <> 'graduated'
+      AND gr.id IS NULL;
+
+    IF v_can_view_full_students THEN
+      SELECT COALESCE(jsonb_agg(
+        jsonb_build_object(
+          'id', tsup.id,
+          'student_name', COALESCE(stu.full_name, 'Mahasiswa'),
+          'student_nim', stu.nim_nip,
+          'thesis_title', ts.title,
+          'assignment_role', CASE WHEN tsup.supervisor_role = 'primary' THEN 'Pembimbing 1' ELSE 'Pembimbing 2' END,
+          'status', CASE WHEN gr.id IS NOT NULL OR stu.academic_status = 'graduated' THEN 'graduated' ELSE tsup.status END,
+          'assignment_date', COALESCE(tsup.assigned_at, tsup.created_at),
+          'is_own', FALSE
+        ) ORDER BY tsup.assigned_at DESC
+      ), '[]'::jsonb)
+      INTO v_history_items
+      FROM public.thesis_supervisors tsup
+      LEFT JOIN public.profiles stu ON stu.id = tsup.student_id
+      LEFT JOIN public.thesis_submissions ts ON ts.id = tsup.thesis_id
+      LEFT JOIN public.graduation_records gr ON gr.thesis_id = tsup.thesis_id AND gr.status = 'graduated'
+      WHERE tsup.lecturer_id = p_lecturer_id
+        AND (
+          tsup.status <> 'active'
+          OR COALESCE(stu.academic_status, 'active') = 'graduated'
+          OR gr.id IS NOT NULL
+        );
+    END IF;
+  ELSE
+    v_max_quota := COALESCE(v_lec.max_examiner_quota, 10);
+
+    SELECT
+      COUNT(DISTINCT ea.thesis_id)::INTEGER,
+      COALESCE(jsonb_agg(
+        jsonb_build_object(
+          'id', ea.id,
+          'student_name', CASE
+            WHEN v_can_view_full_students OR es.student_id = v_uid THEN COALESCE(stu.full_name, 'Mahasiswa')
+            ELSE 'Mahasiswa Sidang (Privat)'
+          END,
+          'student_nim', CASE
+            WHEN v_can_view_full_students OR es.student_id = v_uid THEN stu.nim_nip
+            ELSE NULL
+          END,
+          'thesis_title', CASE
+            WHEN v_can_view_full_students OR es.student_id = v_uid THEN ts.title
+            ELSE COALESCE(ts.research_field, 'Sidang Tugas Akhir')
+          END,
+          'assignment_role', CASE ea.examiner_role
+            WHEN 'chair' THEN 'Ketua Penguji'
+            WHEN 'examiner_1' THEN 'Penguji 1'
+            ELSE 'Penguji 2'
+          END,
+          'status', es.status,
+          'assignment_date', es.exam_date::TEXT,
+          'is_own', (es.student_id = v_uid)
+        ) ORDER BY es.exam_date DESC
+      ), '[]'::jsonb)
+    INTO v_active_count, v_active_items
+    FROM public.examiner_assignments ea
+    JOIN public.exam_schedules es ON es.id = ea.schedule_id
+    LEFT JOIN public.profiles stu ON stu.id = es.student_id
+    LEFT JOIN public.thesis_submissions ts ON ts.id = ea.thesis_id
+    LEFT JOIN public.graduation_records gr ON gr.thesis_id = ea.thesis_id AND gr.status = 'graduated'
+    WHERE ea.lecturer_id = p_lecturer_id
+      AND ea.examiner_role IN ('chair', 'examiner_1', 'examiner_2')
+      AND es.status <> 'cancelled'
+      AND COALESCE(stu.academic_status, 'active') <> 'graduated'
+      AND gr.id IS NULL;
+
+    IF v_can_view_full_students THEN
+      SELECT COALESCE(jsonb_agg(
+        jsonb_build_object(
+          'id', ea.id,
+          'student_name', COALESCE(stu.full_name, 'Mahasiswa'),
+          'student_nim', stu.nim_nip,
+          'thesis_title', ts.title,
+          'assignment_role', CASE ea.examiner_role
+            WHEN 'chair' THEN 'Ketua Penguji'
+            WHEN 'examiner_1' THEN 'Penguji 1'
+            ELSE 'Penguji 2'
+          END,
+          'status', CASE WHEN gr.id IS NOT NULL OR stu.academic_status = 'graduated' THEN 'graduated' ELSE es.status END,
+          'assignment_date', es.exam_date::TEXT,
+          'is_own', FALSE
+        ) ORDER BY es.exam_date DESC
+      ), '[]'::jsonb)
+      INTO v_history_items
+      FROM public.examiner_assignments ea
+      JOIN public.exam_schedules es ON es.id = ea.schedule_id
+      LEFT JOIN public.profiles stu ON stu.id = es.student_id
+      LEFT JOIN public.thesis_submissions ts ON ts.id = ea.thesis_id
+      LEFT JOIN public.graduation_records gr ON gr.thesis_id = ea.thesis_id AND gr.status = 'graduated'
+      WHERE ea.lecturer_id = p_lecturer_id
+        AND ea.examiner_role IN ('chair', 'examiner_1', 'examiner_2')
+        AND (
+          es.status = 'cancelled'
+          OR COALESCE(stu.academic_status, 'active') = 'graduated'
+          OR gr.id IS NOT NULL
+        );
+    END IF;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'lecturer', jsonb_build_object(
+      'id', v_lec.id,
+      'full_name', v_lec.full_name,
+      'title_prefix', v_lec.title_prefix,
+      'title_suffix', v_lec.title_suffix,
+      'nim_nip', v_lec.nim_nip,
+      'program_id', v_lec.program_id,
+      'program_name', v_prog_name,
+      'position', v_lec."position",
+      'research_field', v_lec.research_field,
+      'consultation_schedule', v_lec.consultation_schedule,
+      'max_supervisee_quota', COALESCE(v_lec.max_supervisee_quota, 10),
+      'max_examiner_quota', COALESCE(v_lec.max_examiner_quota, 10)
+    ),
+    'category', v_cat,
+    'max_quota', v_max_quota,
+    'active_count', COALESCE(v_active_count, 0),
+    'available_quota', GREATEST(0, v_max_quota - COALESCE(v_active_count, 0)),
+    'can_view_full_students', v_can_view_full_students,
+    'can_edit_quota', (
+      v_caller_role = 'super_admin'
+      OR (v_caller_role = 'program_admin' AND (v_caller_prog IS NULL OR v_caller_prog = v_lec.program_id))
+    ),
+    'active_items', v_active_items,
+    'history_items', v_history_items
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.get_lecturer_quota_detail(UUID, TEXT) TO authenticated;
+
+-- Admin-only RPC to update supervisor and/or examiner max quotas
+CREATE OR REPLACE FUNCTION public.admin_update_lecturer_quotas(
+  p_lecturer_id UUID,
+  p_max_supervisee_quota INTEGER DEFAULT NULL,
+  p_max_examiner_quota INTEGER DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_caller_role TEXT := public.current_user_role();
+  v_caller_prog UUID;
+  v_lec public.profiles%ROWTYPE;
+BEGIN
+  IF NOT public.is_program_admin() THEN
+    RAISE EXCEPTION 'Hanya Super Admin atau Admin Program Studi yang dapat mengubah kuota dosen.';
+  END IF;
+
+  IF p_max_supervisee_quota IS NOT NULL AND (p_max_supervisee_quota < 0 OR p_max_supervisee_quota > 100) THEN
+    RAISE EXCEPTION 'Kuota pembimbing harus berada di antara 0 hingga 100.';
+  END IF;
+
+  IF p_max_examiner_quota IS NOT NULL AND (p_max_examiner_quota < 0 OR p_max_examiner_quota > 100) THEN
+    RAISE EXCEPTION 'Kuota penguji harus berada di antara 0 hingga 100.';
+  END IF;
+
+  SELECT * INTO v_lec FROM public.profiles p WHERE p.id = p_lecturer_id LIMIT 1;
+  IF v_lec.id IS NULL THEN
+    RAISE EXCEPTION 'Data dosen tidak ditemukan.';
+  END IF;
+
+  IF v_caller_role = 'program_admin' THEN
+    SELECT p.program_id INTO v_caller_prog FROM public.profiles p WHERE p.id = auth.uid() LIMIT 1;
+    IF v_caller_prog IS NOT NULL AND v_lec.program_id IS DISTINCT FROM v_caller_prog THEN
+      RAISE EXCEPTION 'Admin Program Studi hanya dapat mengubah kuota dosen pada program studinya sendiri.';
+    END IF;
+  END IF;
+
+  UPDATE public.profiles
+  SET
+    max_supervisee_quota = COALESCE(p_max_supervisee_quota, max_supervisee_quota),
+    max_examiner_quota = COALESCE(p_max_examiner_quota, max_examiner_quota),
+    updated_at = NOW()
+  WHERE id = p_lecturer_id;
+
+  RETURN jsonb_build_object(
+    'id', p_lecturer_id,
+    'max_supervisee_quota', COALESCE(p_max_supervisee_quota, v_lec.max_supervisee_quota),
+    'max_examiner_quota', COALESCE(p_max_examiner_quota, v_lec.max_examiner_quota)
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.admin_update_lecturer_quotas(UUID, INTEGER, INTEGER) TO authenticated;

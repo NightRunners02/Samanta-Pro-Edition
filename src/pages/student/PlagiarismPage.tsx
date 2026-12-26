@@ -3,34 +3,36 @@ import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
+  Clock,
   FileSearch,
+  History,
+  Link2,
   Loader2,
   Lock,
   Send,
+  ShieldCheck,
+  XCircle,
 } from 'lucide-react';
 import { EmptyState } from '../../components/ui/EmptyState';
-import { FileUploadField } from '../../components/ui/FileUploadField';
 import {
   PostDefenseStepper,
   isDefenseCompleted,
 } from '../../components/ui/PostDefenseStepper';
-import {
-  RealtimeDocumentPreviewPanel,
-  SavedDocumentCard,
-} from '../../components/ui/RealtimeDocumentPreviewPanel';
 import { TableSkeleton } from '../../components/ui/Skeleton';
-import { StatusBadge } from '../../components/ui/StatusBadge';
+import { PLAGIARISM_STATUS_LABELS, StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { syncCompletedExamSchedules } from '../../lib/decreeService';
-import { logActivity, supabase, uploadPrivateDocument } from '../../lib/supabase';
-import { computeEffectiveExamStatus, formatDateTime } from '../../lib/utils';
+import { validateSubmissionUrl } from '../../lib/plagiarismUrl';
+import { formatSupabaseError, logActivity, supabase } from '../../lib/supabase';
+import { cn, computeEffectiveExamStatus, formatDateTime } from '../../lib/utils';
 import type {
   DefenseRegistration,
   ExamSchedule,
   ExamScore,
   GraduationRecord,
   PlagiarismCheck,
+  PlagiarismStudentStatus,
   Program,
   ThesisDocument,
   ThesisRevision,
@@ -53,16 +55,14 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
   const [defenseSchedule, setDefenseSchedule] = useState<ExamSchedule | null>(null);
   const [defenseRegistration, setDefenseRegistration] = useState<DefenseRegistration | null>(null);
   const [scores, setScores] = useState<ExamScore[]>([]);
-  const [fullThesisDoc, setFullThesisDoc] = useState<ThesisDocument | null>(null);
   const [thesisRevision, setThesisRevision] = useState<ThesisRevision | null>(null);
-  const [record, setRecord] = useState<PlagiarismCheck | null>(null);
+  const [fullThesisDoc, setFullThesisDoc] = useState<ThesisDocument | null>(null);
   const [graduation, setGraduation] = useState<GraduationRecord | null>(null);
-  const [reportDoc, setReportDoc] = useState<ThesisDocument | null>(null);
-  const [supportingDoc, setSupportingDoc] = useState<ThesisDocument | null>(null);
+  const [record, setRecord] = useState<PlagiarismStudentStatus | null>(null);
 
-  const [reportFile, setReportFile] = useState<File | null>(null);
-  const [supportingFile, setSupportingFile] = useState<File | null>(null);
-  const [activePreviewSlot, setActivePreviewSlot] = useState<'report' | 'supporting'>('report');
+  // Ephemeral input state — strictly cleared immediately after successful submit
+  const [documentUrlInput, setDocumentUrlInput] = useState('');
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   const loadData = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -70,40 +70,31 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
       if (!opts?.silent) setLoading(true);
       await syncCompletedExamSchedules();
 
-      const [{ data: tData }, { data: pData }] = await Promise.all([
-        supabase
-          .from('thesis_submissions')
-          .select('*')
-          .eq('student_id', profile.id)
-          .order('created_at', { ascending: false })
-          .limit(1)
-          .maybeSingle(),
-        profile.program_id
-          ? supabase.from('programs').select('*').eq('id', profile.program_id).maybeSingle()
-          : Promise.resolve({ data: null }),
-      ]);
+      const { data: tData } = await supabase
+        .from('thesis_submissions')
+        .select('*')
+        .eq('student_id', profile.id)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
 
       const currentThesis = (tData as ThesisSubmission) || null;
       setThesis(currentThesis);
-      setProgram((pData as Program) || null);
 
       if (currentThesis) {
         const [
-          { data: plagData },
+          { data: pData },
           { data: schedData },
           { data: defRegData },
           { data: scoreData },
           { data: revData },
-          { data: fullDocData },
+          { data: docData },
           { data: gradData },
+          { data: plagStatusData },
         ] = await Promise.all([
-          supabase
-            .from('plagiarism_checks')
-            .select('*')
-            .eq('thesis_id', currentThesis.id)
-            .order('created_at', { ascending: false })
-            .limit(1)
-            .maybeSingle(),
+          currentThesis.program_id
+            ? supabase.from('programs').select('*').eq('id', currentThesis.program_id).maybeSingle()
+            : Promise.resolve({ data: null }),
           supabase
             .from('exam_schedules')
             .select('*')
@@ -120,7 +111,11 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
             .limit(1)
             .maybeSingle(),
           supabase.from('exam_scores').select('*').eq('thesis_id', currentThesis.id),
-          supabase.from('thesis_revisions').select('*').eq('thesis_id', currentThesis.id).maybeSingle(),
+          supabase
+            .from('thesis_revisions')
+            .select('*')
+            .eq('thesis_id', currentThesis.id)
+            .maybeSingle(),
           supabase
             .from('thesis_documents')
             .select('*')
@@ -136,67 +131,38 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
             .order('created_at', { ascending: false })
             .limit(1)
             .maybeSingle(),
+          supabase.rpc('get_my_plagiarism_status', { p_thesis_id: currentThesis.id }),
         ]);
 
-        const currentRecord = (plagData as PlagiarismCheck) || null;
+        setProgram((pData as Program) || null);
         const rawSched = (schedData as ExamSchedule) || null;
-        setRecord(currentRecord);
         setDefenseSchedule(
           rawSched ? { ...rawSched, status: computeEffectiveExamStatus(rawSched) } : null
         );
         setDefenseRegistration((defRegData as DefenseRegistration) || null);
         setScores((scoreData || []) as ExamScore[]);
         setThesisRevision((revData as ThesisRevision) || null);
-        setFullThesisDoc((fullDocData as ThesisDocument) || null);
+        setFullThesisDoc((docData as ThesisDocument) || null);
         setGraduation((gradData as GraduationRecord) || null);
-
-        const docIds = [currentRecord?.document_id, currentRecord?.supporting_document_id].filter(
-          Boolean
-        ) as string[];
-        if (docIds.length > 0) {
-          const { data: docsData } = await supabase
-            .from('thesis_documents')
-            .select('*')
-            .in('id', docIds);
-          const docsMap = new Map<string, ThesisDocument>(
-            ((docsData || []) as ThesisDocument[]).map((d) => [d.id, d])
-          );
-          setReportDoc(currentRecord?.document_id ? docsMap.get(currentRecord.document_id) || null : null);
-          setSupportingDoc(
-            currentRecord?.supporting_document_id
-              ? docsMap.get(currentRecord.supporting_document_id) || null
-              : null
-          );
-        } else {
-          setReportDoc(null);
-          setSupportingDoc(null);
-        }
+        setRecord((plagStatusData as PlagiarismStudentStatus) || null);
       } else {
         setRecord(null);
-        setDefenseSchedule(null);
-        setDefenseRegistration(null);
-        setScores([]);
-        setThesisRevision(null);
-        setFullThesisDoc(null);
-        setGraduation(null);
-        setReportDoc(null);
-        setSupportingDoc(null);
       }
 
       if (!opts?.silent) setLoading(false);
     },
-    [profile?.id, profile?.program_id]
+    [profile?.id]
   );
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
-  // Realtime sync for plagiarism verification, defense status, scores, documents, and yudisium
+  // Realtime sync on non-secret status table (raw URLs are NEVER in supabase_realtime)
   useEffect(() => {
     if (!profile?.id) return;
     const channel = supabase
-      .channel(`student_plagiarism_realtime_${profile.id}`)
+      .channel(`student_plagiarism_status_${profile.id}`)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'plagiarism_checks', filter: `student_id=eq.${profile.id}` },
@@ -204,22 +170,7 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'thesis_documents', filter: `student_id=eq.${profile.id}` },
-        () => loadData({ silent: true })
-      )
-      .on(
-        'postgres_changes',
         { event: '*', schema: 'public', table: 'exam_schedules', filter: `student_id=eq.${profile.id}` },
-        () => loadData({ silent: true })
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'defense_registrations', filter: `student_id=eq.${profile.id}` },
-        () => loadData({ silent: true })
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'graduation_records', filter: `student_id=eq.${profile.id}` },
         () => loadData({ silent: true })
       )
       .subscribe();
@@ -229,347 +180,400 @@ export function PlagiarismPage({ onNavigate, embedded = false }: PlagiarismPageP
     };
   }, [profile?.id, loadData]);
 
-  const maxAllowed = program?.max_plagiarism_pct ?? systemSettings?.default_max_plagiarism_pct ?? 25;
-  const defenseEnded = isDefenseCompleted(defenseSchedule, defenseRegistration, scores);
-  const canSubmit =
-    defenseEnded &&
-    (!record || ['not_submitted', 'revision_required', 'rejected'].includes(record.status));
+  const maxAllowed =
+    record?.max_allowed_percent ??
+    program?.max_plagiarism_pct ??
+    systemSettings?.default_max_plagiarism_pct ??
+    25;
 
-  const handleSelectReportFile = (file: File | null) => {
-    setReportFile(file);
-    if (file) setActivePreviewSlot('report');
-  };
+  const defenseDone = isDefenseCompleted(defenseSchedule, defenseRegistration, scores);
+  const currentStatus = record?.status || 'not_submitted';
+  const canSubmitUrl =
+    defenseDone &&
+    ['not_submitted', 'revision_required', 'rejected'].includes(currentStatus);
 
-  const handleSelectSupportingFile = (file: File | null) => {
-    setSupportingFile(file);
-    if (file) setActivePreviewSlot('supporting');
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmitUrl = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!profile || !thesis) return;
-    if (!defenseEnded) {
-      showToast(
-        'Sidang akhir belum berakhir',
-        'warning',
-        'Hasil cek plagiasi hanya dapat diunggah setelah pelaksanaan Sidang Akhir berakhir.'
-      );
-      return;
-    }
-    if (!reportFile && !record?.document_id) {
-      showToast('Unggah berkas hasil cek plagiasi terlebih dahulu', 'warning');
+    if (!thesis || !profile) return;
+
+    setValidationError(null);
+    const validation = validateSubmissionUrl(documentUrlInput);
+    if (!validation.valid || !validation.normalizedUrl) {
+      setValidationError(validation.error || 'URL dokumen tidak valid.');
       return;
     }
 
     setSubmitting(true);
-    let docId = record?.document_id || null;
-
-    if (reportFile) {
-      const up = await uploadPrivateDocument({
-        file: reportFile,
-        userId: profile.id,
-        studentId: profile.id,
-        category: 'plagiarism_report',
-        title: `Bukti Hasil Cek Plagiasi — ${profile.full_name}`,
-        thesisId: thesis.id,
-        parentDocumentId: docId,
-        versionNumber: reportDoc ? reportDoc.version_number + 1 : 1,
-        maxUploadMb: systemSettings?.max_upload_mb || 25,
-      });
-
-      if (up.error || !up.data) {
-        setSubmitting(false);
-        showToast('Gagal mengunggah bukti plagiasi', 'error', up.error || 'Error');
-        return;
-      }
-      docId = up.data.id;
-    }
-
-    let suppId = record?.supporting_document_id || null;
-    if (supportingFile) {
-      const up2 = await uploadPrivateDocument({
-        file: supportingFile,
-        userId: profile.id,
-        studentId: profile.id,
-        category: 'supporting_document',
-        title: `Dokumen Pendukung Plagiasi — ${profile.full_name}`,
-        thesisId: thesis.id,
-        parentDocumentId: suppId,
-        versionNumber: supportingDoc ? supportingDoc.version_number + 1 : 1,
-        maxUploadMb: systemSettings?.max_upload_mb || 25,
-      });
-      if (up2.error) {
-        setSubmitting(false);
-        showToast('Gagal mengunggah dokumen pendukung', 'error', up2.error);
-        return;
-      }
-      if (up2.data) suppId = up2.data.id;
-    }
-
-    const payload = {
-      thesis_id: thesis.id,
-      student_id: profile.id,
-      document_id: docId,
-      supporting_document_id: suppId,
-      max_allowed_percent: maxAllowed,
-      tool_used: 'Manual Verification (Document Upload)',
-      status: 'pending_verification',
-      submitted_at: new Date().toISOString(),
-    };
-
-    const { data: saved, error } = record
-      ? await supabase.from('plagiarism_checks').update(payload).eq('id', record.id).select('*').single()
-      : await supabase.from('plagiarism_checks').insert(payload).select('*').single();
-
+    const { data, error } = await supabase.rpc('submit_plagiarism_url', {
+      p_thesis_id: thesis.id,
+      p_document_url: validation.normalizedUrl,
+    });
     setSubmitting(false);
+
     if (error) {
-      showToast('Gagal mengirim verifikasi plagiasi', 'error', error.message);
+      const msg = formatSupabaseError(error, 'Gagal mengirim URL untuk verifikasi.');
+      setValidationError(msg);
+      showToast('Pengiriman URL gagal', 'error', msg);
       return;
     }
 
-    await logActivity('submit_plagiarism_check', 'plagiarism_checks', saved.id, {});
-    setReportFile(null);
-    setSupportingFile(null);
-    showToast('Dokumen plagiasi dikirim untuk verifikasi Admin Prodi', 'success');
-    loadData({ silent: true });
+    // Immediately purge URL from React state & log activity WITHOUT raw URL
+    setDocumentUrlInput('');
+    setValidationError(null);
+    const returnedId = (data as { id?: string } | null)?.id || record?.id || thesis.id;
+    await logActivity('submit_plagiarism_url', 'plagiarism_checks', returnedId, {
+      mode: 'url',
+    });
+
+    showToast(
+      'URL berhasil dikirim',
+      'success',
+      'Tautan dokumen telah diterima oleh Admin. Demi keamanan, URL disembunyikan dari tampilan mahasiswa.'
+    );
+    await loadData({ silent: true });
   };
 
-  if (loading) return <TableSkeleton rows={4} columns={3} />;
+  if (loading) {
+    return <TableSkeleton rows={4} columns={3} />;
+  }
 
   if (!thesis) {
     return (
       <EmptyState
         icon={FileSearch}
-        title="Belum Ada Tugas Akhir Aktif"
-        description="Anda harus memiliki judul tugas akhir yang terdaftar sebelum mengunggah dokumen cek plagiasi."
+        title="Verifikasi Plagiasi Belum Tersedia"
+        description="Tahap verifikasi plagiasi berbasis URL akan dibuka setelah sidang tugas akhir selesai dilaksanakan."
       />
     );
   }
 
+  const stepperPlagiarism: PlagiarismCheck | null = record
+    ? {
+        id: record.id,
+        thesis_id: record.thesis_id,
+        student_id: record.student_id,
+        similarity_percent: record.is_result_published ? record.similarity_percent : null,
+        max_allowed_percent: record.max_allowed_percent,
+        tool_used: 'URL Verification',
+        status: record.status,
+        reviewer_notes: record.is_result_published ? record.reviewer_notes : null,
+        is_result_published: record.is_result_published,
+        verified_by: null,
+        verified_at: record.is_result_published ? record.verified_at : null,
+        submitted_at: record.submitted_at,
+        created_at: record.created_at,
+      }
+    : null;
+
+  const statusBannerLabel = PLAGIARISM_STATUS_LABELS[currentStatus] || 'Belum Mengirim URL';
+
   return (
-    <div className="space-y-6 max-w-7xl">
+    <div className={cn('space-y-6', !embedded && 'max-w-6xl')}>
       {!embedded && (
-        <>
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <h1 className="text-xl font-bold tracking-tight">Verifikasi Plagiasi (Pasca Ujian TA)</h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Unggah hasil pemeriksaan kemiripan naskah final setelah ujian berakhir sebagai syarat menuju Yudisium. Batas maksimal prodi:{' '}
-                <span className="font-mono font-semibold">{maxAllowed}%</span>.
-              </p>
-            </div>
-            <StatusBadge status={record?.status || 'not_submitted'} />
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-bold tracking-tight">Verifikasi Plagiasi (Berbasis URL)</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Kirimkan tautan dokumen tugas akhir Anda untuk diperiksa oleh Administrator. Tidak perlu mengunggah file PDF.
+            </p>
           </div>
-
-          <PostDefenseStepper
-            currentPage="plagiarism"
-            defenseSchedule={defenseSchedule}
-            defenseRegistration={defenseRegistration}
-            scores={scores}
-            fullThesisDoc={fullThesisDoc}
-            thesisRevision={thesisRevision}
-            plagiarism={record}
-            graduation={graduation}
-            onNavigate={onNavigate}
-          />
-        </>
-      )}
-
-      {!defenseEnded && (
-        <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-          <div className="flex items-start gap-3">
-            <Lock className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
-            <div>
-              <p className="font-semibold text-amber-900 dark:text-amber-200">
-                Unggah Hasil Cek Plagiasi Dibuka Setelah Sidang Akhir Berakhir
-              </p>
-              <p className="text-amber-800 dark:text-amber-300 mt-0.5">
-                Selesaikan pelaksanaan Sidang Akhir dan finalisasi penilaian terlebih dahulu sebelum mengunggah bukti cek plagiasi naskah final.
-              </p>
-            </div>
-          </div>
-          {onNavigate && (
-            <button
-              type="button"
-              onClick={() => onNavigate('defense')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-medium shrink-0"
-            >
-              <span>Lihat Status Sidang</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          )}
+          <StatusBadge status={currentStatus} customLabel={statusBannerLabel} />
         </div>
       )}
 
-      {record?.status === 'approved' && (
-        <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/20 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-          <div className="flex items-start gap-3">
-            <CheckCircle2 className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
-            <div>
-              <p className="font-semibold text-emerald-900 dark:text-emerald-200">
-                Verifikasi Plagiasi Disetujui ({record.similarity_percent ?? 0}%)
-              </p>
-              <p className="text-emerald-800 dark:text-emerald-300 mt-0.5">
-                Anda telah memenuhi syarat plagiasi. Lanjutkan ke step berikutnya untuk mengajukan berkas Yudisium hingga kelulusan resmi.
-              </p>
-            </div>
+      {!embedded && (
+        <PostDefenseStepper
+          currentPage="plagiarism"
+          defenseSchedule={defenseSchedule}
+          defenseRegistration={defenseRegistration}
+          scores={scores}
+          fullThesisDoc={fullThesisDoc}
+          thesisRevision={thesisRevision}
+          plagiarism={stepperPlagiarism}
+          graduation={graduation}
+          onNavigate={onNavigate}
+        />
+      )}
+
+      {/* Defense gate notice */}
+      {!defenseDone && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-5 flex items-start gap-3 text-xs text-slate-600 dark:text-slate-300">
+          <Lock className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-semibold text-slate-900 dark:text-slate-100">
+              Menunggu Pelaksanaan Ujian Tugas Akhir
+            </p>
+            <p>
+              Formulir pengiriman URL verifikasi plagiasi akan aktif secara otomatis setelah ujian tugas akhir Anda selesai dilaksanakan.
+            </p>
           </div>
-          {onNavigate && (
-            <button
-              type="button"
-              onClick={() => onNavigate('yudisium')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium shrink-0"
-            >
-              <span>Lanjut ke Pengajuan Yudisium</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          )}
         </div>
       )}
 
-      {record && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3 text-xs">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div>
-              <p className="text-slate-500">Persentase Terverifikasi</p>
-              <p className="text-lg font-bold font-mono tabular-nums mt-0.5">
-                {record.similarity_percent !== null ? `${record.similarity_percent}%` : 'Menunggu Verifikasi'}
-              </p>
-            </div>
-            <div>
-              <p className="text-slate-500">Batas Maksimal Prodi</p>
-              <p className="text-lg font-bold font-mono tabular-nums mt-0.5">{record.max_allowed_percent}%</p>
-            </div>
-            <div>
-              <p className="text-slate-500">Tanggal Pengajuan</p>
-              <p className="font-mono mt-1">{formatDateTime(record.submitted_at)}</p>
-            </div>
-          </div>
-
-          {record.reviewer_notes && (
-            <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-900/50 bg-amber-50/60 dark:bg-amber-950/20 flex items-start gap-2">
-              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-              <p className="text-amber-800 dark:text-amber-300">{record.reviewer_notes}</p>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Side-by-Side Upload & Realtime Preview */}
+      {/* Main Split Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <form
-          onSubmit={handleSubmit}
-          className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold">Unggah Hasil Cek Plagiasi</h2>
-            <StatusBadge status={record?.status || 'not_submitted'} />
+        {/* Left: URL Submission & Security Notice */}
+        <div className="lg:col-span-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Pengiriman URL Dokumen Tugas Akhir
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Batas maksimal kemiripan program studi:{' '}
+                <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                  {maxAllowed}%
+                </span>
+              </p>
+            </div>
+            <StatusBadge status={currentStatus} customLabel={statusBannerLabel} />
           </div>
 
-          {reportDoc && (
-            <SavedDocumentCard
-              label="Laporan Hasil Cek Plagiasi Tersimpan"
-              doc={reportDoc}
-              isActivePreview={activePreviewSlot === 'report' && !reportFile}
-              replacedByLocalFile={reportFile}
-              onPreview={() => setActivePreviewSlot('report')}
-            />
+          {/* Security assurance strip */}
+          <div className="rounded-lg border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 p-3.5 flex items-start gap-2.5 text-xs text-blue-900 dark:text-blue-200">
+            <ShieldCheck className="w-4 h-4 text-blue-700 dark:text-cyan-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5 leading-relaxed">
+              <p className="font-semibold">Privasi URL Dilindungi</p>
+              <p className="text-[11px] text-blue-800/90 dark:text-blue-200/80">
+                Setelah dikirim, URL asli Anda hanya dapat dilihat dan diperiksa oleh Administrator. Sistem menyembunyikan tautan, pratinjau, dan detail internal dari tampilan mahasiswa.
+              </p>
+            </div>
+          </div>
+
+          {/* Confirmation card when URL already received */}
+          {record?.has_submitted_url && currentStatus !== 'not_submitted' && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-2.5 text-xs">
+              <div className="flex items-center gap-2">
+                {currentStatus === 'approved' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                ) : currentStatus === 'rejected' ? (
+                  <XCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                ) : currentStatus === 'revision_required' ? (
+                  <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                ) : (
+                  <Clock className="w-4 h-4 text-blue-700 dark:text-cyan-400 shrink-0" />
+                )}
+                <p className="font-semibold text-slate-900 dark:text-slate-100">
+                  {currentStatus === 'pending_verification'
+                    ? 'URL telah diterima oleh Admin — menunggu pemeriksaan'
+                    : currentStatus === 'under_verification'
+                      ? 'URL sedang dalam proses verifikasi oleh Admin'
+                      : currentStatus === 'revision_required'
+                        ? 'Admin meminta perbaikan / pengiriman ulang URL dokumen'
+                        : currentStatus === 'rejected'
+                          ? 'Pengajuan verifikasi ditolak oleh Admin'
+                          : 'Verifikasi plagiasi telah selesai'}
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-3 pt-1 border-t border-slate-200/70 dark:border-slate-800 text-[11px]">
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400 block">Waktu Diterima</span>
+                  <span className="font-mono text-slate-800 dark:text-slate-200">
+                    {formatDateTime(record.url_received_at || record.submitted_at)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400 block">Tautan Dokumen</span>
+                  <span className="inline-flex items-center gap-1 font-medium text-slate-600 dark:text-slate-400">
+                    <Lock className="w-3 h-3" />
+                    Disembunyikan (Khusus Admin)
+                  </span>
+                </div>
+              </div>
+            </div>
           )}
 
-          {canSubmit && (
-            <FileUploadField
-              label={
-                reportDoc
-                  ? 'Ganti Laporan Hasil Cek Kemiripan (PDF)'
-                  : 'Laporan Hasil Cek Kemiripan (PDF) *'
-              }
-              accept=".pdf"
-              maxMb={systemSettings?.max_upload_mb || 25}
-              selectedFile={reportFile}
-              onSelectFile={handleSelectReportFile}
-              helperText={
-                reportDoc
-                  ? 'Berkas tersimpan tetap aman jika Anda tidak memilih file baru.'
-                  : undefined
-              }
-            />
-          )}
+          {/* URL Form — only shown when submission or resubmission is allowed */}
+          {canSubmitUrl && (
+            <form onSubmit={handleSubmitUrl} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="plagiarism-document-url"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
+                >
+                  URL Dokumen Tugas Akhir
+                </label>
+                <div className="relative">
+                  <Link2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="plagiarism-document-url"
+                    type="url"
+                    required
+                    autoComplete="off"
+                    value={documentUrlInput}
+                    onChange={(e) => {
+                      setDocumentUrlInput(e.target.value);
+                      if (validationError) setValidationError(null);
+                    }}
+                    placeholder="https://drive.google.com/..."
+                    className="w-full pl-9 pr-3 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
+                  Pastikan tautan aktif dan dapat diakses oleh Administrator (contoh: Google Drive dengan izin lihat/baca). Jangan mengunggah file PDF pada halaman ini.
+                </p>
+                {validationError && (
+                  <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400 mt-1.5 flex items-center gap-1">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{validationError}</span>
+                  </p>
+                )}
+              </div>
 
-          {supportingDoc && (
-            <SavedDocumentCard
-              label="Dokumen Pendukung Tersimpan"
-              doc={supportingDoc}
-              isActivePreview={activePreviewSlot === 'supporting' && !supportingFile}
-              replacedByLocalFile={supportingFile}
-              onPreview={() => setActivePreviewSlot('supporting')}
-            />
-          )}
-
-          {canSubmit && (
-            <FileUploadField
-              label={
-                supportingDoc
-                  ? 'Ganti Dokumen Pendukung (PDF/Gambar)'
-                  : 'Dokumen Pendukung (Opsional)'
-              }
-              accept=".pdf,.png,.jpg,.jpeg"
-              maxMb={systemSettings?.max_upload_mb || 25}
-              selectedFile={supportingFile}
-              onSelectFile={handleSelectSupportingFile}
-              helperText={
-                supportingDoc
-                  ? 'Berkas tersimpan tetap aman jika Anda tidak memilih file baru.'
-                  : undefined
-              }
-            />
-          )}
-
-          {!defenseEnded && !record && (
-            <p className="text-[11px] text-slate-500 dark:text-slate-400 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 px-3 py-2">
-              Formulir unggah akan aktif otomatis setelah Sidang Akhir Anda dinyatakan selesai.
-            </p>
-          )}
-
-          {defenseEnded && !canSubmit && (
-            <p className="text-[11px] text-slate-500 dark:text-slate-400 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 px-3 py-2">
-              Dokumen plagiasi Anda tetap tersimpan aman dan dapat dipratinjau atau diunduh ulang melalui panel di sebelah kanan.
-            </p>
-          )}
-
-          {canSubmit && (
-            <div className="flex justify-end pt-2">
               <button
                 type="submit"
-                disabled={submitting || (!reportFile && !record?.document_id)}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-50"
+                disabled={submitting || !documentUrlInput.trim()}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition-colors disabled:opacity-50"
               >
-                {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                Kirim Untuk Verifikasi
+                {submitting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {currentStatus === 'revision_required' || currentStatus === 'rejected'
+                    ? 'Kirim Ulang URL untuk Verifikasi'
+                    : 'Kirim URL untuk Verifikasi'}
+                </span>
               </button>
+            </form>
+          )}
+
+          {currentStatus === 'approved' && (
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+              <p className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">
+                Syarat verifikasi plagiasi telah terpenuhi.
+              </p>
+              {onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('yudisium')}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 dark:text-cyan-400 hover:underline shrink-0"
+                >
+                  <span>Lanjut Yudisium</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           )}
-        </form>
+        </div>
 
-        <div className="lg:col-span-7">
-          <RealtimeDocumentPreviewPanel
-            title="Realtime Preview Bukti Plagiasi"
-            activeSlotId={activePreviewSlot}
-            onSelectSlot={(id) => setActivePreviewSlot(id as 'report' | 'supporting')}
-            slots={[
-              {
-                id: 'report',
-                label: 'Laporan Plagiasi',
-                localFile: reportFile,
-                savedDoc: reportDoc,
-              },
-              {
-                id: 'supporting',
-                label: 'Dokumen Pendukung',
-                localFile: supportingFile,
-                savedDoc: supportingDoc,
-              },
-            ]}
-          />
+        {/* Right: Published Verification Result & Status History */}
+        <div className="lg:col-span-6 space-y-6">
+          {/* Verification Result Card (ONLY shows details when Admin has published) */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Hasil Verifikasi Plagiasi
+            </h2>
+
+            {!record || !record.is_result_published ? (
+              <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 px-4 py-8 text-center space-y-1.5">
+                <Clock className="w-5 h-5 text-slate-400 mx-auto" />
+                <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Hasil pemeriksaan belum dipublikasikan
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                  Rincian persentase kemiripan, catatan pemeriksa, dan rekomendasi tindak lanjut akan ditampilkan di sini setelah Admin mempublikasikan hasil verifikasi.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-4 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 p-3.5">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Status Hasil</p>
+                    <div className="mt-1">
+                      <StatusBadge status={record.status} customLabel={statusBannerLabel} />
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 p-3.5">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Persentase Kemiripan
+                    </p>
+                    <p className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                      {record.similarity_percent !== null ? `${record.similarity_percent}%` : '—'}
+                      <span className="text-[11px] font-normal text-slate-500 ml-1.5">
+                        (Maks {record.max_allowed_percent}%)
+                      </span>
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Tanggal Pemeriksaan</p>
+                    <p className="font-mono text-slate-800 dark:text-slate-200 mt-0.5">
+                      {formatDateTime(record.verified_at || record.published_at)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Pemeriksa</p>
+                    <p className="font-medium text-slate-800 dark:text-slate-200 mt-0.5">
+                      {record.checked_by_name || 'Administrator Program Studi'}
+                    </p>
+                  </div>
+                </div>
+
+                {record.reviewer_notes && (
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 space-y-1">
+                    <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      Catatan Verifikasi Admin
+                    </p>
+                    <p className="text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-line">
+                      {record.reviewer_notes}
+                    </p>
+                  </div>
+                )}
+
+                {record.recommendation && (
+                  <div className="rounded-lg border border-blue-100 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 p-3.5 space-y-1">
+                    <p className="text-[11px] font-semibold text-blue-800 dark:text-cyan-300">
+                      Rekomendasi Tindak Lanjut
+                    </p>
+                    <p className="text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-line">
+                      {record.recommendation}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Public Status History (NO raw URLs) */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-3">
+            <div className="flex items-center gap-1.5">
+              <History className="w-4 h-4 text-slate-400" />
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Riwayat Status Verifikasi
+              </h2>
+            </div>
+
+            {!record?.history || record.history.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400 py-4 text-center">
+                Belum ada riwayat perubahan status verifikasi.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {record.history.map((log) => (
+                  <div key={log.id} className="py-3 space-y-1 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <StatusBadge
+                        status={log.new_status}
+                        customLabel={PLAGIARISM_STATUS_LABELS[log.new_status] || log.new_status}
+                      />
+                      <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                        {formatDateTime(log.created_at)}
+                      </span>
+                    </div>
+                    {log.notes && (
+                      <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                        {log.notes}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

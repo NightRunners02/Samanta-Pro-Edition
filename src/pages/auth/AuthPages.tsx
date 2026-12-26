@@ -23,12 +23,18 @@ import {
 } from '../../lib/passwordPolicy';
 import { formatSupabaseError, supabase } from '../../lib/supabase';
 import type { Department, Program } from '../../types/database';
+import campusArchitectureImg from '../../assets/images/taflow_campus_architecture_1795267592702.jpg';
 
 type AuthView = 'login' | 'register' | 'forgot' | 'reset';
 type RecoveryStage = 'identify' | 'new_password' | 'done';
 type RecoveryAccountType = 'student' | 'lecturer';
 
-export function AuthPages() {
+interface AuthPagesProps {
+  initialView?: 'login' | 'register';
+  onBackToLanding?: () => void;
+}
+
+export function AuthPages({ initialView = 'login', onBackToLanding }: AuthPagesProps = {}) {
   const {
     signInWithIdentifier,
     signUpStudent,
@@ -39,7 +45,7 @@ export function AuthPages() {
   const { theme, toggleTheme } = useTheme();
   const { showToast } = useToast();
 
-  const [view, setView] = useState<AuthView>(isPasswordRecovery ? 'reset' : 'login');
+  const [view, setView] = useState<AuthView>(isPasswordRecovery ? 'reset' : initialView);
   const [submitting, setSubmitting] = useState(false);
   const [showPass, setShowPass] = useState(false);
 
@@ -154,7 +160,7 @@ export function AuthPages() {
       showToast('Gagal masuk', 'error', error);
       return;
     }
-    showToast('Berhasil masuk ke TAFlow', 'success');
+    showToast('Berhasil masuk ke Samanta – TAFlow', 'success');
   };
 
   const handleRegister = async (e: React.FormEvent) => {
@@ -189,7 +195,7 @@ export function AuthPages() {
       return;
     }
 
-    showToast('Pendaftaran berhasil', 'success', 'Selamat datang di TAFlow.');
+    showToast('Pendaftaran berhasil', 'success', 'Selamat datang di Samanta – TAFlow.');
   };
 
   const loadChallenge = useCallback(async () => {
@@ -379,28 +385,32 @@ export function AuthPages() {
   const recoveryStrength = useMemo(() => evaluatePasswordStrength(newPassword), [newPassword]);
   const recoveryMatch = newPassword.length > 0 && newPassword === confirmNewPassword;
 
-  const appName = systemSettings?.app_name || 'TAFlow';
+  const appName = systemSettings?.app_name && systemSettings.app_name !== 'TAFlow'
+    ? systemSettings.app_name
+    : 'Samanta – TAFlow';
 
   return (
     <div className="min-h-screen grid lg:grid-cols-12 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Left Institutional Showcase Panel */}
       <div className="hidden lg:flex lg:col-span-6 relative overflow-hidden bg-slate-900 flex-col justify-between p-10 text-white">
         <img
-          src="/src/assets/images/taflow_campus_architecture_1795267592702.jpg"
+          src={campusArchitectureImg}
           alt="Perpustakaan riset akademik modern"
-          referrerPolicy="no-referrer"
           className="absolute inset-0 w-full h-full object-cover opacity-40"
         />
         <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-900/75 to-slate-950/60" />
 
-        <div className="relative z-10 flex items-center gap-3">
+        <div className="relative z-10 flex items-center gap-3.5">
           <img
-            src="/src/assets/images/taflow_academic_crest_1795267591909.jpg"
-            alt={appName}
-            referrerPolicy="no-referrer"
-            className="w-10 h-10 rounded-lg object-cover border border-white/20"
+            src="/assets/logo-umm-white.png"
+            alt="Logo Resmi Universitas Muhammadiyah Malang"
+            className="h-12 w-auto object-contain shrink-0"
           />
-          <span className="text-xl font-bold tracking-tight font-display">{appName}</span>
+          <span className="h-8 w-px bg-white/25 shrink-0" aria-hidden="true" />
+          <div className="leading-tight">
+            <span className="text-lg font-bold tracking-tight font-display block">{appName}</span>
+            <span className="text-[11px] text-slate-300 block">Sistem Informasi Tugas Akhir</span>
+          </div>
         </div>
 
         <div className="relative z-10 max-w-lg space-y-5">
@@ -408,16 +418,16 @@ export function AuthPages() {
             Platform Terpadu Manajemen Tugas Akhir Akademik
           </h1>
           <p className="text-sm text-slate-300 leading-relaxed">
-            Mengelola seluruh siklus tugas akhir secara transparan dan terstruktur — mulai dari pengajuan judul, penetapan dosen pembimbing, bimbingan digital, seminar proposal, sidang akhir, penilaian rubrik, verifikasi plagiasi, hingga yudisium.
+            Mengelola seluruh siklus tugas akhir secara transparan dan terstruktur — mulai dari pengajuan judul, penetapan dosen pembimbing, bimbingan digital, sidang akhir, penilaian rubrik, verifikasi plagiasi berbasis URL, hingga yudisium.
           </p>
           <div className="grid grid-cols-3 gap-4 pt-4 border-t border-white/15 text-xs">
             <div>
-              <p className="font-semibold text-white">9 Tahap Terpantau</p>
+              <p className="font-semibold text-white">8 Fase Terpantau</p>
               <p className="text-slate-400 mt-0.5">Alur progres otomatis</p>
             </div>
             <div>
-              <p className="font-semibold text-white">Signed Document</p>
-              <p className="text-slate-400 mt-0.5">Private storage terenkripsi</p>
+              <p className="font-semibold text-white">SK Digital QR</p>
+              <p className="text-slate-400 mt-0.5">Verifikasi keaslian resmi</p>
             </div>
             <div>
               <p className="font-semibold text-white">Deteksi Bentrok</p>
@@ -433,17 +443,32 @@ export function AuthPages() {
 
       {/* Right Authentication Form Panel */}
       <div className="lg:col-span-6 flex flex-col justify-between p-6 sm:p-10 lg:p-14 bg-white dark:bg-slate-950">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2.5 lg:hidden">
-            <img
-              src="/src/assets/images/taflow_academic_crest_1795267591909.jpg"
-              alt={appName}
-              referrerPolicy="no-referrer"
-              className="w-8 h-8 rounded-lg object-cover"
-            />
-            <span className="text-lg font-bold tracking-tight font-display">{appName}</span>
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            {onBackToLanding && (
+              <button
+                type="button"
+                onClick={onBackToLanding}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-cyan-400 transition-colors"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Beranda</span>
+              </button>
+            )}
+            <div className="flex items-center gap-2.5 lg:hidden">
+              <img
+                src="/assets/logo-umm-red.png"
+                alt="Logo Resmi Universitas Muhammadiyah Malang"
+                className="h-8 w-auto object-contain shrink-0 dark:hidden"
+              />
+              <img
+                src="/assets/logo-umm-white.png"
+                alt="Logo Resmi Universitas Muhammadiyah Malang"
+                className="h-8 w-auto object-contain shrink-0 hidden dark:block"
+              />
+              <span className="text-sm font-bold tracking-tight font-display">{appName}</span>
+            </div>
           </div>
-          <div className="hidden lg:block" />
           <button
             type="button"
             onClick={toggleTheme}

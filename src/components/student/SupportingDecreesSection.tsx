@@ -149,10 +149,10 @@ export function SupportingDecreesSection({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div>
           <h2 id="berkas-pendukung-heading" className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Berkas Pendukung
+            SK KOP Resmi &amp; Berkas Pendukung
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Surat Keputusan resmi penetapan pembimbing dan penguji tugas akhir dalam format PDF A4.
+            Surat Keputusan ber-KOP resmi dengan tanda tangan QR dan stempel digital fakultas/prodi. Tersedia otomatis setelah persyaratan penetapan terpenuhi.
           </p>
         </div>
         <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">

@@ -77,6 +77,7 @@ export type ExamRegistrationStatus =
 export type PlagiarismStatus =
   | 'not_submitted'
   | 'pending_verification'
+  | 'under_verification'
   | 'approved'
   | 'rejected'
   | 'revision_required';
@@ -151,6 +152,7 @@ export interface Profile {
   research_field: string | null;
   consultation_schedule: string | null;
   max_supervisee_quota: number;
+  max_examiner_quota?: number;
   avatar_url: string | null;
   is_active: boolean;
   notification_prefs: {
@@ -460,13 +462,21 @@ export interface PlagiarismCheck {
   id: string;
   thesis_id: string;
   student_id: string;
-  document_id: string | null;
-  supporting_document_id: string | null;
+  document_id?: string | null;
+  supporting_document_id?: string | null;
+  submission_mode?: string | null;
+  has_submitted_url?: boolean;
+  url_received_at?: string | null;
+  url_version?: number;
   similarity_percent: number | null;
   max_allowed_percent: number;
   tool_used: string | null;
   status: PlagiarismStatus;
   reviewer_notes: string | null;
+  recommendation?: string | null;
+  checked_by_name?: string | null;
+  is_result_published?: boolean;
+  published_at?: string | null;
   verified_by: string | null;
   verified_at: string | null;
   submitted_at: string | null;
@@ -475,6 +485,75 @@ export interface PlagiarismCheck {
   thesis?: ThesisSubmission;
   document?: ThesisDocument | null;
   supporting_document?: ThesisDocument | null;
+}
+
+export interface PlagiarismStatusLogItem {
+  id: string;
+  previous_status: string | null;
+  new_status: string;
+  notes: string | null;
+  actor_name?: string | null;
+  actor_role?: string | null;
+  is_public?: boolean;
+  created_at: string;
+}
+
+export interface PlagiarismStudentStatus {
+  id: string;
+  thesis_id: string;
+  student_id: string;
+  submission_mode: string;
+  has_submitted_url: boolean;
+  url_received_at: string | null;
+  url_version: number;
+  max_allowed_percent: number;
+  status: PlagiarismStatus;
+  is_result_published: boolean;
+  published_at: string | null;
+  similarity_percent: number | null;
+  reviewer_notes: string | null;
+  recommendation: string | null;
+  checked_by_name: string | null;
+  verified_at: string | null;
+  submitted_at: string | null;
+  created_at: string;
+  updated_at?: string;
+  history: PlagiarismStatusLogItem[];
+}
+
+export interface PlagiarismAdminRow {
+  id: string;
+  thesis_id: string;
+  student_id: string;
+  student_name: string | null;
+  student_nim: string | null;
+  program_name: string | null;
+  thesis_title: string | null;
+  submission_mode: string;
+  has_submitted_url: boolean;
+  document_url: string | null;
+  url_version: number;
+  url_received_at: string | null;
+  url_history_count: number;
+  max_allowed_percent: number;
+  status: PlagiarismStatus;
+  is_result_published: boolean;
+  published_at: string | null;
+  similarity_percent: number | null;
+  reviewer_notes: string | null;
+  recommendation: string | null;
+  checked_by_name: string | null;
+  verified_at: string | null;
+  submitted_at: string | null;
+  created_at: string;
+}
+
+export interface PlagiarismUrlHistoryItem {
+  id: string;
+  document_url: string;
+  version_number: number;
+  is_latest: boolean;
+  submitted_at: string;
 }
 
 export interface GraduationRecord {
@@ -818,3 +897,64 @@ export interface OfficialDocumentVerificationResult {
   revoked_at: string | null;
   revocation_reason: string | null;
 }
+
+export type QuotaCategory = 'supervisor' | 'examiner';
+export type QuotaStatusCode = 'available' | 'almost_full' | 'full';
+
+export interface LecturerQuotaDirectoryRow {
+  id: string;
+  full_name: string;
+  title_prefix: string | null;
+  title_suffix: string | null;
+  nim_nip: string | null;
+  role_code: RoleCode;
+  program_id: string | null;
+  program_name: string | null;
+  position: string | null;
+  research_field: string | null;
+  consultation_schedule: string | null;
+  max_quota: number;
+  active_count: number;
+  available_quota: number;
+  quota_status: QuotaStatusCode;
+  history_count: number;
+  has_dual_role: boolean;
+  is_available: boolean;
+}
+
+export interface LecturerQuotaAssignmentItem {
+  id: string;
+  student_name: string;
+  student_nim: string | null;
+  thesis_title: string | null;
+  assignment_role: string;
+  status: string;
+  assignment_date: string | null;
+  is_own: boolean;
+}
+
+export interface LecturerQuotaDetailPayload {
+  lecturer: {
+    id: string;
+    full_name: string;
+    title_prefix: string | null;
+    title_suffix: string | null;
+    nim_nip: string | null;
+    program_id: string | null;
+    program_name: string | null;
+    position: string | null;
+    research_field: string | null;
+    consultation_schedule: string | null;
+    max_supervisee_quota: number;
+    max_examiner_quota: number;
+  };
+  category: QuotaCategory;
+  max_quota: number;
+  active_count: number;
+  available_quota: number;
+  can_view_full_students: boolean;
+  can_edit_quota: boolean;
+  active_items: LecturerQuotaAssignmentItem[];
+  history_items: LecturerQuotaAssignmentItem[];
+}
+

@@ -257,7 +257,7 @@ export function YudisiumPage({ onNavigate, initialTab = 'yudisium' }: YudisiumPa
     },
     {
       key: 'plagiarism_ok',
-      label: 'Bukti plagiasi telah diverifikasi & disetujui',
+      label: 'Verifikasi plagiasi berbasis URL telah selesai & disetujui',
       met: plagiarism?.status === 'approved',
       targetPage: 'plagiarism',
     },

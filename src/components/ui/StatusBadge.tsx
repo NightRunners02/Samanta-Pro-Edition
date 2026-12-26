@@ -51,6 +51,28 @@ const STATUS_CONFIG: Record<
   upload_terbuka: { label: 'Upload Terbuka', colorClass: 'text-emerald-700 dark:text-emerald-400', icon: 'check' },
 };
 
+export const PLAGIARISM_STATUS_LABELS: Record<string, string> = {
+  not_submitted: 'Belum Mengirim URL',
+  pending_verification: 'Menunggu Verifikasi Admin',
+  under_verification: 'Sedang Diverifikasi',
+  revision_required: 'Perlu Perbaikan URL',
+  rejected: 'Ditolak',
+  approved: 'Selesai Diverifikasi',
+};
+
+export const CHAPTER_PROGRESS_STATUS_LABELS: Record<string, string> = {
+  locked: 'Belum Dimulai',
+  not_started: 'Belum Dimulai',
+  active: 'Sedang Dikerjakan',
+  in_progress: 'Sedang Dikerjakan',
+  waiting_review: 'Menunggu Review',
+  waiting_confirmation: 'Menunggu Review',
+  submitted: 'Menunggu Review',
+  needs_revision: 'Perlu Revisi',
+  confirmed: 'Disetujui',
+  approved: 'Disetujui',
+};
+
 export function StatusBadge({
   status,
   customLabel,

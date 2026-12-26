@@ -324,6 +324,24 @@ export const NAV_ITEMS: NavItem[] = [
     breadcrumb: ['Konfigurasi', 'System Settings'],
   },
 
+  // Shared Lecturer Quota Directory (single collapsible parent in sidebar for ALL roles)
+  {
+    id: 'quota-supervisors',
+    label: 'Dosen Pembimbing',
+    group: 'Kuota Pembimbing & Penguji',
+    icon: UserCheck,
+    roles: ['super_admin', 'program_admin', 'supervisor', 'examiner', 'student'],
+    breadcrumb: ['Kuota Pembimbing & Penguji', 'Dosen Pembimbing'],
+  },
+  {
+    id: 'quota-examiners',
+    label: 'Dosen Penguji',
+    group: 'Kuota Pembimbing & Penguji',
+    icon: ClipboardCheck,
+    roles: ['super_admin', 'program_admin', 'supervisor', 'examiner', 'student'],
+    breadcrumb: ['Kuota Pembimbing & Penguji', 'Dosen Penguji'],
+  },
+
   // Shared Account Pages
   {
     id: 'notifications',
