@@ -1,13 +1,20 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Calendar, Clock, Eye, Loader2, MessageSquarePlus, Send, User } from 'lucide-react';
+import { SkKopProgressGuidanceSection } from '../../components/student/SkKopProgressGuidanceSection';
 import { DocumentViewerModal } from '../../components/ui/DocumentViewerModal';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { FileUploadField } from '../../components/ui/FileUploadField';
 import { Modal } from '../../components/ui/Modal';
 import { TableSkeleton } from '../../components/ui/Skeleton';
-import { StatusBadge } from '../../components/ui/StatusBadge';
+import { GUIDANCE_STATUS_LABELS, StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+import {
+  ensureSkKopDecreeIfEligible,
+  evaluateSkKopEligibility,
+  loadSkKopIssuanceJobs,
+  mapJobToIssuanceState,
+} from '../../lib/decreeService';
 import {
   getSignedDocumentUrl,
   logActivity,
@@ -17,6 +24,10 @@ import {
 } from '../../lib/supabase';
 import { formatDate, formatDateTime } from '../../lib/utils';
 import type {
+  DecreeType,
+  OfficialDecree,
+  SkKopEligibilityResult,
+  SkKopIssuanceState,
   SupervisionSession,
   ThesisDocument,
   ThesisSubmission,
@@ -33,6 +44,12 @@ export function ThesisGuidancePage() {
   const [supervisorLoads, setSupervisorLoads] = useState<Record<string, number>>({});
   const [avatarUrls, setAvatarUrls] = useState<Record<string, string>>({});
   const [sessions, setSessions] = useState<SupervisionSession[]>([]);
+  const [skDecrees, setSkDecrees] = useState<OfficialDecree[]>([]);
+  const [skEligibility, setSkEligibility] = useState<SkKopEligibilityResult | null>(null);
+  const [skIssuanceState, setSkIssuanceState] = useState<SkKopIssuanceState | null>(null);
+  const [skEligibilityError, setSkEligibilityError] = useState<string | null>(null);
+  const [generatingDecreeType, setGeneratingDecreeType] = useState<DecreeType | null>(null);
+  const attemptedSkRef = useRef<Record<string, { inFlight: boolean; done: boolean }>>({});
 
   const [modalOpen, setModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -66,7 +83,7 @@ export function ThesisGuidancePage() {
     setThesis(currentThesis);
 
     if (currentThesis) {
-      const [{ data: supData }, { data: sessData }] = await Promise.all([
+      const [{ data: supData }, { data: sessData }, { data: decreeData }, eligRes, jobsMap] = await Promise.all([
         supabase
           .from('thesis_supervisors')
           .select('*, lecturer:profiles!thesis_supervisors_lecturer_id_fkey(*, program:programs(*))')
@@ -77,7 +94,16 @@ export function ThesisGuidancePage() {
           .from('supervision_sessions')
           .select('*, lecturer:profiles!supervision_sessions_lecturer_id_fkey(*), attachment:thesis_documents(*)')
           .eq('thesis_id', currentThesis.id)
-          .order('scheduled_date', { ascending: false }),
+          .order('scheduled_date', { ascending: true })
+          .order('scheduled_time', { ascending: true }),
+        supabase
+          .from('official_decrees')
+          .select('*')
+          .eq('thesis_id', currentThesis.id)
+          .eq('decree_type', 'sk_bimbingan')
+          .order('version_number', { ascending: false }),
+        evaluateSkKopEligibility(currentThesis.id, 'sk_bimbingan'),
+        loadSkKopIssuanceJobs(currentThesis.id),
       ]);
 
       const sups = (supData || []) as ThesisSupervisor[];
@@ -106,6 +132,22 @@ export function ThesisGuidancePage() {
       setSupervisorLoads(loads);
       setAvatarUrls(urls);
       setSessions((sessData || []) as SupervisionSession[]);
+      setSkDecrees((decreeData || []) as OfficialDecree[]);
+      if (eligRes.error) {
+        setSkEligibilityError(eligRes.error);
+        setSkEligibility(null);
+      } else {
+        setSkEligibilityError(null);
+        setSkEligibility(eligRes.single || null);
+      }
+      setSkIssuanceState((prev) =>
+        prev?.status === 'processing' ? prev : mapJobToIssuanceState(jobsMap.sk_bimbingan)
+      );
+    } else {
+      setSkDecrees([]);
+      setSkEligibility(null);
+      setSkIssuanceState(null);
+      setSkEligibilityError(null);
     }
 
     setLoading(false);
@@ -121,11 +163,109 @@ export function ThesisGuidancePage() {
         { event: '*', schema: 'public', table: 'supervision_sessions', filter: `student_id=eq.${profile.id}` },
         loadData
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'official_decrees', filter: `student_id=eq.${profile.id}` },
+        loadData
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'sk_kop_issuance_jobs', filter: `student_id=eq.${profile.id}` },
+        loadData
+      )
       .subscribe();
     return () => {
       supabase.removeChannel(channel);
     };
   }, [loadData, profile?.id]);
+
+  const handleRetrySkKop = useCallback(async () => {
+    if (!thesis) return;
+    if (skEligibility?.data_hash) {
+      delete attemptedSkRef.current[`${thesis.id}:sk_bimbingan:${skEligibility.data_hash}`];
+    }
+    setGeneratingDecreeType('sk_bimbingan');
+    const res = await ensureSkKopDecreeIfEligible({
+      thesisId: thesis.id,
+      decreeType: 'sk_bimbingan',
+      actorProfileId: profile?.id || null,
+      isAdminAction: false,
+      forceRetry: true,
+      onStatusChange: (nextState) => setSkIssuanceState(nextState),
+    });
+    setGeneratingDecreeType(null);
+    if (res.data) {
+      const created = res.data;
+      setSkDecrees((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+      showToast('SK KOP Bimbingan TA berhasil diterbitkan', 'success');
+      loadData();
+    } else if (res.error) {
+      showToast('Penerbitan SK KOP gagal', 'error', res.error);
+    }
+  }, [thesis, skEligibility?.data_hash, profile?.id, showToast, loadData]);
+
+  useEffect(() => {
+    if (loading || !thesis || !skEligibility?.eligible) return;
+    const latest = skDecrees
+      .filter((d) => d.decree_type === 'sk_bimbingan')
+      .sort((a, b) => b.version_number - a.version_number)
+      .find((d) => d.is_latest);
+    if (latest && !latest.needs_reissue && latest.assignment_hash === skEligibility.data_hash) {
+      return;
+    }
+    if (skIssuanceState?.status === 'processing') return;
+    if (skIssuanceState?.status === 'failed' && skIssuanceState.retryCount >= skIssuanceState.maxRetries) {
+      return;
+    }
+
+    const key = `${thesis.id}:sk_bimbingan:${skEligibility.data_hash}`;
+    const tracker = attemptedSkRef.current[key];
+    if (tracker?.inFlight || tracker?.done) return;
+    attemptedSkRef.current[key] = { inFlight: true, done: false };
+
+    const run = async () => {
+      setGeneratingDecreeType('sk_bimbingan');
+      try {
+        const res = await ensureSkKopDecreeIfEligible({
+          thesisId: thesis.id,
+          decreeType: 'sk_bimbingan',
+          actorProfileId: profile?.id || null,
+          isAdminAction: false,
+          onStatusChange: (nextState) => setSkIssuanceState(nextState),
+        });
+        if (res.data) {
+          const created = res.data;
+          attemptedSkRef.current[key] = { inFlight: false, done: true };
+          setSkDecrees((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+          showToast('SK KOP Bimbingan TA berhasil diterbitkan otomatis', 'success');
+        } else {
+          attemptedSkRef.current[key] = {
+            inFlight: false,
+            done: true,
+          };
+          if (res.error) {
+            showToast('Penerbitan SK KOP otomatis gagal', 'error', res.error);
+          }
+        }
+      } catch (err) {
+        attemptedSkRef.current[key] = { inFlight: false, done: true };
+        const msg = err instanceof Error ? err.message : 'Terjadi kesalahan saat menerbitkan SK KOP.';
+        setSkIssuanceState({
+          status: 'failed',
+          error: msg,
+          failedAt: new Date().toISOString(),
+          retryCount: 1,
+          maxRetries: 3,
+          nextRetryAt: null,
+          storagePath: null,
+        });
+        showToast('Penerbitan SK KOP otomatis gagal', 'error', msg);
+      } finally {
+        setGeneratingDecreeType(null);
+      }
+    };
+    run();
+  }, [loading, thesis, skEligibility, skDecrees, skIssuanceState, profile?.id, showToast]);
 
   const handleCreateSession = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -244,9 +384,12 @@ export function ThesisGuidancePage() {
       },
     ];
 
+    const nextStatus =
+      revisionSession.status === 'needs_revision' ? 'requested' : revisionSession.status;
     const { error } = await supabase
       .from('supervision_sessions')
       .update({
+        status: nextStatus,
         student_notes: revisionNote.trim(),
         attachment_document_id: attachmentId,
         revision_history: updatedHistory,
@@ -306,6 +449,61 @@ export function ThesisGuidancePage() {
           Ajukan Bimbingan
         </button>
       </div>
+
+      {/* Guidance KPI Summary */}
+      {(() => {
+        const approvedCount = sessions.filter((s) => s.status === 'completed').length;
+        const waitingCount = sessions.filter(
+          (s) => s.status === 'requested' || s.status === 'scheduled' || s.status === 'rescheduled'
+        ).length;
+        const revisionCount = sessions.filter((s) => s.status === 'needs_revision').length;
+        const minRequired = skEligibility?.metrics?.min_guidance_sessions ?? null;
+        return (
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">Total Bimbingan</p>
+              <p className="text-xl font-bold font-mono tabular-nums mt-1">{sessions.length}</p>
+            </div>
+            <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20 p-4">
+              <p className="text-[11px] text-emerald-700 dark:text-emerald-400">Disetujui</p>
+              <p className="text-xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
+                {approvedCount}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">Minimal Wajib</p>
+              <p className="text-xl font-bold font-mono tabular-nums mt-1">
+                {minRequired !== null ? minRequired : '—'}
+              </p>
+            </div>
+            <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/20 p-4">
+              <p className="text-[11px] text-blue-700 dark:text-cyan-400">Menunggu Persetujuan</p>
+              <p className="text-xl font-bold font-mono tabular-nums text-blue-700 dark:text-cyan-400 mt-1">
+                {waitingCount}
+              </p>
+            </div>
+            <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20 p-4">
+              <p className="text-[11px] text-amber-700 dark:text-amber-400">Perlu Revisi</p>
+              <p className="text-xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400 mt-1">
+                {revisionCount}
+              </p>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Automatic SK KOP Card for Bimbingan TA */}
+      <SkKopProgressGuidanceSection
+        thesis={thesis}
+        studentProfile={profile}
+        decrees={skDecrees}
+        eligibility={{ sk_bimbingan: skEligibility }}
+        issuanceStates={{ sk_bimbingan: skIssuanceState }}
+        generatingType={generatingDecreeType}
+        visibleTypes={['sk_bimbingan']}
+        eligibilityError={skEligibilityError}
+        onRetry={handleRetrySkKop}
+      />
 
       {/* Supervisors Info Cards */}
       <div className="space-y-3">
@@ -404,7 +602,10 @@ export function ThesisGuidancePage() {
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    <StatusBadge status={s.status} />
+                    <StatusBadge
+                      status={s.status}
+                      customLabel={GUIDANCE_STATUS_LABELS[s.status] || undefined}
+                    />
                   </div>
                 </div>
 

@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Calendar, CheckCircle2, Clock, Eye, Loader2, XCircle } from 'lucide-react';
+import { Calendar, CheckCircle2, Clock, Eye, Loader2, XCircle, AlertCircle } from 'lucide-react';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { DocumentViewerModal } from '../../components/ui/DocumentViewerModal';
 import { Modal } from '../../components/ui/Modal';
-import { StatusBadge } from '../../components/ui/StatusBadge';
+import { GUIDANCE_STATUS_LABELS, StatusBadge } from '../../components/ui/StatusBadge';
 import { UserAvatar } from '../../components/ui/UserAvatar';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+import { ensureSkKopDecreeIfEligible } from '../../lib/decreeService';
 import { getSignedAvatarUrls, logActivity, sendNotification, supabase } from '../../lib/supabase';
 import { formatDate } from '../../lib/utils';
 import type { GuidanceStatus, SupervisionSession, ThesisDocument } from '../../types/database';
@@ -120,6 +121,10 @@ export function GuidanceManagementPage() {
 
   const handleDecision = async (status: GuidanceStatus) => {
     if (!profile || !activeSession || saving) return;
+    if (status === 'needs_revision' && !lecturerNotes.trim()) {
+      showToast('Catatan revisi wajib diisi', 'warning', 'Tuliskan arahan perbaikan untuk mahasiswa sebelum meminta revisi.');
+      return;
+    }
     setSaving(true);
 
     const history = [
@@ -127,7 +132,7 @@ export function GuidanceManagementPage() {
       {
         timestamp: new Date().toISOString(),
         actor: profile.full_name,
-        note: lecturerNotes.trim() || `Status diperbarui menjadi ${status}`,
+        note: lecturerNotes.trim() || `Status diperbarui menjadi ${GUIDANCE_STATUS_LABELS[status] || status}`,
         status,
       },
     ];
@@ -143,8 +148,8 @@ export function GuidanceManagementPage() {
       })
       .eq('id', activeSession.id);
 
-    setSaving(false);
     if (error) {
+      setSaving(false);
       showToast('Gagal memperbarui sesi bimbingan', 'error', error.message);
       return;
     }
@@ -155,10 +160,12 @@ export function GuidanceManagementPage() {
         status === 'scheduled'
           ? 'Dijadwalkan'
           : status === 'completed'
-            ? 'Selesai'
-            : status === 'rescheduled'
-              ? 'Dijadwalkan Ulang'
-              : 'Ditolak'
+            ? 'Disetujui'
+            : status === 'needs_revision'
+              ? 'Perlu Revisi'
+              : status === 'rescheduled'
+                ? 'Dijadwalkan Ulang'
+                : 'Ditolak'
       }`,
       message:
         lecturerNotes.trim() ||
@@ -169,9 +176,29 @@ export function GuidanceManagementPage() {
     });
     await logActivity(`guidance_${status}`, 'supervision_sessions', activeSession.id, {});
 
+    let skIssuedMsg = '';
+    let skErrorMsg: string | null = null;
+    if (status === 'completed') {
+      const autoSk = await ensureSkKopDecreeIfEligible({
+        thesisId: activeSession.thesis_id,
+        decreeType: 'sk_bimbingan',
+        actorProfileId: profile.id,
+        isAdminAction: false,
+      });
+      if (autoSk.data) {
+        skIssuedMsg = ' — SK KOP Bimbingan TA otomatis diterbitkan!';
+      } else if (autoSk.error && autoSk.eligibility?.eligible) {
+        skErrorMsg = autoSk.error;
+      }
+    }
+
+    setSaving(false);
     setActiveSession(null);
     setLecturerNotes('');
-    showToast('Sesi bimbingan diperbarui', 'success');
+    showToast(`Sesi bimbingan diperbarui${skIssuedMsg}`, 'success');
+    if (skErrorMsg) {
+      showToast('Penerbitan otomatis SK KOP perlu dicoba ulang', 'warning', skErrorMsg);
+    }
     loadData(false);
   };
 
@@ -226,7 +253,12 @@ export function GuidanceManagementPage() {
     {
       key: 'status',
       header: 'Status',
-      render: (r) => <StatusBadge status={r.status} />,
+      render: (r) => (
+        <StatusBadge
+          status={r.status}
+          customLabel={GUIDANCE_STATUS_LABELS[r.status] || undefined}
+        />
+      ),
     },
     {
       key: 'actions',
@@ -300,10 +332,11 @@ export function GuidanceManagementPage() {
             className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900"
           >
             <option value="all">Semua Status ({sessions.length})</option>
-            <option value="requested">Menunggu ({pendingCount})</option>
+            <option value="requested">Menunggu Persetujuan ({pendingCount})</option>
             <option value="scheduled">Dijadwalkan</option>
-            <option value="rescheduled">Dijadwalkan Ulang</option>
-            <option value="completed">Selesai</option>
+            <option value="rescheduled">Dijadwal Ulang</option>
+            <option value="needs_revision">Perlu Revisi</option>
+            <option value="completed">Disetujui</option>
             <option value="rejected">Ditolak</option>
           </select>
         }
@@ -372,8 +405,17 @@ export function GuidanceManagementPage() {
               <button
                 type="button"
                 disabled={saving}
-                onClick={() => handleDecision('rescheduled')}
+                onClick={() => handleDecision('needs_revision')}
                 className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-amber-200 text-amber-700 hover:bg-amber-50 disabled:opacity-50"
+              >
+                <AlertCircle className="w-3.5 h-3.5" />
+                Perlu Revisi
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleDecision('rescheduled')}
+                className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 disabled:opacity-50"
               >
                 <Calendar className="w-3.5 h-3.5" />
                 Jadwal Alternatif
@@ -393,7 +435,7 @@ export function GuidanceManagementPage() {
                 className="inline-flex items-center gap-1 px-4 py-2 font-medium rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50"
               >
                 {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                Tandai Selesai
+                Setujui Sesi
               </button>
             </div>
           </div>

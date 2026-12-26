@@ -1,9 +1,11 @@
 import { generateOfficialDecreePdf } from './decreePdf';
 import { buildDocumentVerificationUrl } from './pdfDigitalAuth';
 import { logActivity, sendNotification, supabase } from './supabase';
-import { sanitizeReadableFileName } from './utils';
+import { CHAPTER_TITLES, sanitizeReadableFileName } from './utils';
 import type {
   AcademicPeriod,
+  DecreeChapterSnapshot,
+  DecreeGuidanceSnapshot,
   DecreePersonSnapshot,
   DecreeType,
   DefenseRegistration,
@@ -14,10 +16,177 @@ import type {
   OfficialDecreeSnapshot,
   Profile,
   Program,
+  SkKopDocumentStatus,
+  SkKopEligibilityResult,
+  SkKopIssuanceJob,
+  SkKopIssuanceState,
+  SupervisionSession,
   SystemSettings,
+  ThesisProgress,
   ThesisSubmission,
   ThesisSupervisor,
 } from '../types/database';
+
+export const SK_KOP_MAX_RETRIES = 3;
+const inFlightSkKopMap = new Map<
+  string,
+  Promise<{
+    data: OfficialDecree | null;
+    eligibility: SkKopEligibilityResult | null;
+    state: SkKopIssuanceState;
+    error: string | null;
+  }>
+>();
+
+export function mapJobToIssuanceState(job?: SkKopIssuanceJob | null): SkKopIssuanceState | null {
+  if (!job) return null;
+  return {
+    status: job.status,
+    error: job.last_error,
+    failedAt: job.failed_at,
+    retryCount: job.retry_count,
+    maxRetries: job.max_retries || SK_KOP_MAX_RETRIES,
+    nextRetryAt: job.next_retry_at,
+    storagePath: job.storage_path,
+  };
+}
+
+export async function loadSkKopIssuanceJobs(
+  thesisId: string
+): Promise<Partial<Record<'sk_progres_bab' | 'sk_bimbingan', SkKopIssuanceJob>>> {
+  try {
+    const { data, error } = await supabase
+      .from('sk_kop_issuance_jobs')
+      .select('*')
+      .eq('thesis_id', thesisId);
+    if (error || !data) return {};
+    const out: Partial<Record<'sk_progres_bab' | 'sk_bimbingan', SkKopIssuanceJob>> = {};
+    for (const row of data as SkKopIssuanceJob[]) {
+      if (row.decree_type === 'sk_progres_bab' || row.decree_type === 'sk_bimbingan') {
+        out[row.decree_type] = row;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function recordSkKopJobStatus(params: {
+  thesisId: string;
+  decreeType: 'sk_progres_bab' | 'sk_bimbingan';
+  status: SkKopDocumentStatus;
+  dataHash?: string | null;
+  error?: string | null;
+  storagePath?: string | null;
+  decreeId?: string | null;
+  resetRetry?: boolean;
+}): Promise<SkKopIssuanceJob | null> {
+  try {
+    const { data, error } = await supabase.rpc('upsert_sk_kop_job_status', {
+      p_thesis_id: params.thesisId,
+      p_decree_type: params.decreeType,
+      p_status: params.status,
+      p_data_hash: params.dataHash || null,
+      p_last_error: params.error || null,
+      p_storage_path: params.storagePath || null,
+      p_decree_id: params.decreeId || null,
+      p_reset_retry: Boolean(params.resetRetry),
+    });
+    if (error || !data) return null;
+    return data as SkKopIssuanceJob;
+  } catch {
+    return null;
+  }
+}
+
+export async function validateDecreeFileExists(decree: OfficialDecree): Promise<boolean> {
+  if (!decree.file_path) return false;
+  try {
+    const { data, error } = await supabase.storage
+      .from(decree.bucket_name || 'official-decrees')
+      .createSignedUrl(decree.file_path, 60);
+    return !error && Boolean(data?.signedUrl);
+  } catch {
+    return false;
+  }
+}
+
+export function getDecreeLabel(type: DecreeType): string {
+  switch (type) {
+    case 'sk_pembimbing':
+      return 'SK Pembimbing';
+    case 'sk_penguji':
+      return 'SK Penguji';
+    case 'sk_progres_bab':
+      return 'SK KOP – Progres Tugas Akhir Per Bab';
+    case 'sk_bimbingan':
+      return 'SK KOP – Bimbingan TA';
+  }
+}
+
+export function getDecreeCodePrefix(type: DecreeType): string {
+  switch (type) {
+    case 'sk_pembimbing':
+      return 'PB';
+    case 'sk_penguji':
+      return 'PG';
+    case 'sk_progres_bab':
+      return 'BAB';
+    case 'sk_bimbingan':
+      return 'BIM';
+  }
+}
+
+function getDecreeStorageSlug(type: DecreeType): string {
+  switch (type) {
+    case 'sk_pembimbing':
+      return 'SK_Pembimbing';
+    case 'sk_penguji':
+      return 'SK_Penguji';
+    case 'sk_progres_bab':
+      return 'SK_KOP_Progres_Bab';
+    case 'sk_bimbingan':
+      return 'SK_KOP_Bimbingan_TA';
+  }
+}
+
+export async function evaluateSkKopEligibility(
+  thesisId: string,
+  decreeType?: 'sk_progres_bab' | 'sk_bimbingan'
+): Promise<{
+  sk_progres_bab?: SkKopEligibilityResult;
+  sk_bimbingan?: SkKopEligibilityResult;
+  single?: SkKopEligibilityResult;
+  error: string | null;
+}> {
+  const { data, error } = await supabase.rpc('evaluate_sk_kop_eligibility', {
+    p_thesis_id: thesisId,
+    p_decree_type: decreeType || null,
+  });
+
+  if (error) {
+    return { error: error.message };
+  }
+
+  if (decreeType) {
+    return {
+      single: data as SkKopEligibilityResult,
+      [decreeType]: data as SkKopEligibilityResult,
+      error: null,
+    };
+  }
+
+  const payload = (data || {}) as {
+    sk_progres_bab?: SkKopEligibilityResult;
+    sk_bimbingan?: SkKopEligibilityResult;
+  };
+  return {
+    sk_progres_bab: payload.sk_progres_bab,
+    sk_bimbingan: payload.sk_bimbingan,
+    error: null,
+  };
+}
 
 const ROMAN_MONTHS = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
 
@@ -199,6 +368,7 @@ export interface IssueDecreeOptions {
   customIssuerTitle?: string;
   customIssuerNip?: string | null;
   notifyStudent?: boolean;
+  allowMissingFileRecovery?: boolean;
 }
 
 export interface DecreeDraftResult {
@@ -272,11 +442,16 @@ export async function prepareOfficialDecreeDraft(
   const nextVersion = versions.length > 0 ? Math.max(...versions.map((v) => v.version_number)) + 1 : 1;
 
   if (!isAdminAction && versions.length > 0) {
-    return {
-      draft: null,
-      existingLatest,
-      error: 'Perubahan data penugasan harus melalui proses penerbitan ulang oleh admin.',
-    };
+    const canAutoReissue =
+      (decreeType === 'sk_progres_bab' || decreeType === 'sk_bimbingan') &&
+      (Boolean(existingLatest?.needs_reissue) || Boolean(options.allowMissingFileRecovery));
+    if (!canAutoReissue) {
+      return {
+        draft: null,
+        existingLatest,
+        error: 'Perubahan data penugasan harus melalui proses penerbitan ulang oleh admin.',
+      };
+    }
   }
 
   const settings = (settingsRaw as SystemSettings | null) || null;
@@ -334,7 +509,7 @@ export async function prepareOfficialDecreeDraft(
         research_field: s.lecturer?.research_field || null,
       })
     );
-  } else {
+  } else if (decreeType === 'sk_penguji') {
     const [{ data: defRegRaw }, { data: defSchedRaw }] = await Promise.all([
       supabase
         .from('defense_registrations')
@@ -394,6 +569,124 @@ export async function prepareOfficialDecreeDraft(
         research_field: ex.lecturer?.research_field || null,
       })
     );
+  } else if (decreeType === 'sk_progres_bab') {
+    const [eligRes, { data: supData }, { data: chapData }] = await Promise.all([
+      evaluateSkKopEligibility(thesisId, 'sk_progres_bab'),
+      supabase
+        .from('thesis_supervisors')
+        .select('*, lecturer:profiles!thesis_supervisors_lecturer_id_fkey(*)')
+        .eq('thesis_id', thesisId)
+        .eq('status', 'active')
+        .order('supervisor_role'),
+      supabase
+        .from('thesis_progress')
+        .select('*, reviewer:profiles!thesis_progress_reviewer_id_fkey(*), approver:profiles!thesis_progress_approved_by_fkey(*)')
+        .eq('thesis_id', thesisId)
+        .order('chapter_number'),
+    ]);
+
+    if (eligRes.error || !eligRes.single?.eligible) {
+      return {
+        draft: null,
+        existingLatest: null,
+        error:
+          eligRes.single?.missing_requirements?.[0] ||
+          eligRes.error ||
+          'SK KOP Progres Tugas Akhir Per Bab belum memenuhi seluruh persyaratan.',
+      };
+    }
+
+    const supervisors = (supData || []) as ThesisSupervisor[];
+    const chapters = (chapData || []) as ThesisProgress[];
+    assignmentHash = eligRes.single.data_hash;
+    snapshot.supervisors = supervisors.map(
+      (s): DecreePersonSnapshot => ({
+        lecturer_id: s.lecturer_id,
+        full_name: formatLecturerAcademicName(s.lecturer),
+        nim_nip: s.lecturer?.nim_nip || null,
+        role_label: s.supervisor_role === 'primary' ? 'Pembimbing 1' : 'Pembimbing 2',
+        position: s.lecturer?.position || null,
+        research_field: s.lecturer?.research_field || null,
+      })
+    );
+    snapshot.chapters = [1, 2, 3, 4, 5].map((num): DecreeChapterSnapshot => {
+      const ch = chapters.find((item) => item.chapter_number === num);
+      return {
+        chapter_number: num,
+        chapter_title: CHAPTER_TITLES[num] || ch?.chapter_title || `BAB ${num}`,
+        status: ch?.status || 'locked',
+        status_label: 'Disetujui',
+        submitted_at: ch?.submitted_at || null,
+        reviewed_at: ch?.reviewed_at || null,
+        approved_at: ch?.approved_at || null,
+        revision_count: ch?.revision_count || 0,
+        reviewer_name: ch?.approver
+          ? formatLecturerAcademicName(ch.approver)
+          : ch?.reviewer
+            ? formatLecturerAcademicName(ch.reviewer)
+            : supervisors[0]?.lecturer
+              ? formatLecturerAcademicName(supervisors[0].lecturer)
+              : null,
+        feedback: ch?.feedback || null,
+      };
+    });
+  } else {
+    const [eligRes, { data: supData }, { data: sessData }] = await Promise.all([
+      evaluateSkKopEligibility(thesisId, 'sk_bimbingan'),
+      supabase
+        .from('thesis_supervisors')
+        .select('*, lecturer:profiles!thesis_supervisors_lecturer_id_fkey(*)')
+        .eq('thesis_id', thesisId)
+        .eq('status', 'active')
+        .order('supervisor_role'),
+      supabase
+        .from('supervision_sessions')
+        .select('*, lecturer:profiles!supervision_sessions_lecturer_id_fkey(*)')
+        .eq('thesis_id', thesisId)
+        .order('scheduled_date', { ascending: true })
+        .order('scheduled_time', { ascending: true }),
+    ]);
+
+    if (eligRes.error || !eligRes.single?.eligible) {
+      return {
+        draft: null,
+        existingLatest: null,
+        error:
+          eligRes.single?.missing_requirements?.[0] ||
+          eligRes.error ||
+          'SK KOP Bimbingan TA belum memenuhi seluruh persyaratan.',
+      };
+    }
+
+    const supervisors = (supData || []) as ThesisSupervisor[];
+    const sessions = (sessData || []) as SupervisionSession[];
+    assignmentHash = eligRes.single.data_hash;
+    snapshot.min_guidance_sessions = eligRes.single.metrics.min_guidance_sessions ?? null;
+    snapshot.guidance_config_source = eligRes.single.metrics.config_source ?? null;
+    snapshot.approved_guidance_count = eligRes.single.metrics.approved_sessions ?? 0;
+    snapshot.total_guidance_count = eligRes.single.metrics.total_sessions ?? sessions.length;
+    snapshot.supervisors = supervisors.map(
+      (s): DecreePersonSnapshot => ({
+        lecturer_id: s.lecturer_id,
+        full_name: formatLecturerAcademicName(s.lecturer),
+        nim_nip: s.lecturer?.nim_nip || null,
+        role_label: s.supervisor_role === 'primary' ? 'Pembimbing 1' : 'Pembimbing 2',
+        position: s.lecturer?.position || null,
+        research_field: s.lecturer?.research_field || null,
+      })
+    );
+    snapshot.guidance_sessions = sessions
+      .filter((s) => s.status !== 'rejected')
+      .map((s): DecreeGuidanceSnapshot => ({
+        scheduled_date: s.scheduled_date,
+        scheduled_time: s.scheduled_time,
+        chapter_number: s.chapter_number,
+        topic: s.topic,
+        lecturer_name: s.lecturer ? formatLecturerAcademicName(s.lecturer) : 'Dosen Pembimbing',
+        lecturer_notes: s.lecturer_notes || null,
+        status: s.status,
+        status_label: s.status === 'completed' ? 'Disetujui' : s.status,
+      }));
   }
 
   const issuedDate = customIssuedDate || new Date().toISOString().slice(0, 10);
@@ -460,7 +753,7 @@ export async function prepareOfficialDecreeDraft(
   }
 
   const seqSuffix = letterNumber.split('/')[3] || thesis.id.slice(0, 4).toUpperCase();
-  const verificationCode = `${thesis.id.slice(0, 4)}-${decreeType === 'sk_pembimbing' ? 'PB' : 'PG'}-V${nextVersion}-${seqSuffix}`.toUpperCase();
+  const verificationCode = `${thesis.id.slice(0, 4)}-${getDecreeCodePrefix(decreeType)}-V${nextVersion}-${seqSuffix}`.toUpperCase();
   const verificationUrl = buildDocumentVerificationUrl(verificationCode);
 
   const pdfBlob = await generateOfficialDecreePdf({
@@ -482,7 +775,7 @@ export async function prepareOfficialDecreeDraft(
     verificationUrl,
   });
 
-  const labelPrefix = decreeType === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji';
+  const labelPrefix = getDecreeLabel(decreeType).replace(/\s+–\s+/g, ' ');
   const cleanStudentName = sanitizeReadableFileName(student.full_name || 'Mahasiswa');
   const fileName = `${labelPrefix} - ${cleanStudentName}.pdf`;
 
@@ -517,15 +810,28 @@ export async function issueOfficialDecree(
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const { draft, existingLatest, error: prepErr } = await prepareOfficialDecreeDraft(options);
-    if (existingLatest && !options.isAdminAction) {
+    const allowAutoReissue =
+      (options.decreeType === 'sk_progres_bab' || options.decreeType === 'sk_bimbingan') &&
+      (Boolean(existingLatest?.needs_reissue) || Boolean(options.allowMissingFileRecovery));
+    if (existingLatest && !options.isAdminAction && !allowAutoReissue) {
       return { data: existingLatest, error: null };
     }
     if (prepErr || !draft) {
       return { data: null, error: prepErr || 'Gagal menyiapkan dokumen SK.' };
     }
 
+    if (draft.pdfBlob.size <= 0) {
+      return { data: null, error: 'File PDF yang dihasilkan kosong (0 byte).' };
+    }
+    if (draft.pdfBlob.size > 10 * 1024 * 1024) {
+      return {
+        data: null,
+        error: `Ukuran file PDF terlalu besar (${(draft.pdfBlob.size / (1024 * 1024)).toFixed(1)} MB). Maksimal 10 MB.`,
+      };
+    }
+
     const randHex = Math.random().toString(36).slice(2, 8);
-    const storageSlug = options.decreeType === 'sk_pembimbing' ? 'SK_Pembimbing' : 'SK_Penguji';
+    const storageSlug = getDecreeStorageSlug(options.decreeType);
     const filePath = `${draft.student.id}/${options.decreeType}/${Date.now()}_${randHex}_${storageSlug}.pdf`;
     const pdfFile = new File([draft.pdfBlob], draft.fileName, { type: 'application/pdf' });
 
@@ -539,7 +845,7 @@ export async function issueOfficialDecree(
 
     // If Storage upload fails, abort immediately — NO sequence number is burned!
     if (uploadError) {
-      return { data: null, error: uploadError.message };
+      return { data: null, error: `Gagal mengunggah PDF ke Storage: ${uploadError.message}` };
     }
 
     const { data: rpcInserted, error: rpcErr } = await supabase.rpc('save_official_decree', {
@@ -566,6 +872,26 @@ export async function issueOfficialDecree(
     });
 
     if (rpcErr) {
+      // Idempotency recovery: check if another concurrent call already committed the exact same hash
+      const { data: concurrentLatest } = await supabase
+        .from('official_decrees')
+        .select('*')
+        .eq('thesis_id', options.thesisId)
+        .eq('decree_type', options.decreeType)
+        .eq('is_latest', true)
+        .order('version_number', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (
+        concurrentLatest &&
+        !(concurrentLatest as OfficialDecree).needs_reissue &&
+        (concurrentLatest as OfficialDecree).assignment_hash === draft.assignmentHash
+      ) {
+        await supabase.storage.from('official-decrees').remove([filePath]);
+        return { data: concurrentLatest as OfficialDecree, error: null };
+      }
+
       // Remove orphaned storage blob if DB commit rejected (e.g., concurrent conflict)
       await supabase.storage.from('official-decrees').remove([filePath]);
 
@@ -643,8 +969,13 @@ async function finalizeDecreeNotifications(
   draft: DecreeDraftResult,
   options: IssueDecreeOptions
 ): Promise<{ data: OfficialDecree; error: null }> {
-  if (options.notifyStudent ?? true) {
-    const docLabel = options.decreeType === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji';
+  // sk_progres_bab & sk_bimbingan already emit deduplicated notifications & audit logs inside save_official_decree RPC
+  if (
+    (options.notifyStudent ?? true) &&
+    options.decreeType !== 'sk_progres_bab' &&
+    options.decreeType !== 'sk_bimbingan'
+  ) {
+    const docLabel = getDecreeLabel(options.decreeType);
     await sendNotification({
       userId: draft.student.id,
       title: draft.nextVersion > 1 ? `${docLabel} Diperbarui` : `${docLabel} Tersedia`,
@@ -701,6 +1032,266 @@ export async function ensureInitialDecreeIfEligible(params: {
   return res.data;
 }
 
+export async function ensureSkKopDecreeIfEligible(params: {
+  thesisId: string;
+  decreeType: 'sk_progres_bab' | 'sk_bimbingan';
+  actorProfileId?: string | null;
+  isAdminAction?: boolean;
+  forceRetry?: boolean;
+  onStatusChange?: (state: SkKopIssuanceState) => void;
+}): Promise<{
+  data: OfficialDecree | null;
+  eligibility: SkKopEligibilityResult | null;
+  state: SkKopIssuanceState;
+  error: string | null;
+}> {
+  const lockKey = `${params.thesisId}:${params.decreeType}`;
+  const existingFlight = inFlightSkKopMap.get(lockKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const run = async (): Promise<{
+    data: OfficialDecree | null;
+    eligibility: SkKopEligibilityResult | null;
+    state: SkKopIssuanceState;
+    error: string | null;
+  }> => {
+    const emit = (s: SkKopIssuanceState) => {
+      params.onStatusChange?.(s);
+    };
+
+    try {
+      const eligRes = await evaluateSkKopEligibility(params.thesisId, params.decreeType);
+      if (eligRes.error || !eligRes.single) {
+        const errMsg = eligRes.error || 'Gagal memeriksa persyaratan SK KOP dari database.';
+        const failState: SkKopIssuanceState = {
+          status: 'failed',
+          error: errMsg,
+          failedAt: new Date().toISOString(),
+          retryCount: 1,
+          maxRetries: SK_KOP_MAX_RETRIES,
+          nextRetryAt: null,
+          storagePath: null,
+        };
+        emit(failState);
+        return { data: null, eligibility: null, state: failState, error: errMsg };
+      }
+
+      const eligibility = eligRes.single;
+      if (!eligibility.eligible) {
+        const notEligState: SkKopIssuanceState = {
+          status: 'not_eligible',
+          error: null,
+          failedAt: null,
+          retryCount: 0,
+          maxRetries: SK_KOP_MAX_RETRIES,
+          nextRetryAt: null,
+          storagePath: null,
+        };
+        await recordSkKopJobStatus({
+          thesisId: params.thesisId,
+          decreeType: params.decreeType,
+          status: 'not_eligible',
+          dataHash: eligibility.data_hash,
+        });
+        emit(notEligState);
+        return { data: null, eligibility, state: notEligState, error: null };
+      }
+
+      // Check existing latest decree + validate its PDF file actually exists in Storage
+      const { data: existing } = await supabase
+        .from('official_decrees')
+        .select('*')
+        .eq('thesis_id', params.thesisId)
+        .eq('decree_type', params.decreeType)
+        .eq('is_latest', true)
+        .order('version_number', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      const latest = (existing as OfficialDecree | null) || null;
+      let missingFileRecovery = false;
+      if (latest && !latest.needs_reissue && latest.assignment_hash === eligibility.data_hash) {
+        const fileValid = await validateDecreeFileExists(latest);
+        if (fileValid) {
+          const issuedState: SkKopIssuanceState = {
+            status: 'issued',
+            error: null,
+            failedAt: null,
+            retryCount: 0,
+            maxRetries: SK_KOP_MAX_RETRIES,
+            nextRetryAt: null,
+            storagePath: latest.file_path,
+          };
+          await recordSkKopJobStatus({
+            thesisId: params.thesisId,
+            decreeType: params.decreeType,
+            status: 'issued',
+            dataHash: eligibility.data_hash,
+            storagePath: latest.file_path,
+            decreeId: latest.id,
+          });
+          emit(issuedState);
+          return { data: latest, eligibility, state: issuedState, error: null };
+        }
+        missingFileRecovery = true;
+        try {
+          await supabase.rpc('request_sk_kop_reissue', {
+            p_thesis_id: params.thesisId,
+            p_decree_type: params.decreeType,
+            p_reason: 'File PDF tidak ditemukan di Supabase Storage',
+          });
+        } catch {
+          // Non-fatal if Section 13 SQL has not been applied yet
+        }
+      }
+
+      const jobs = await loadSkKopIssuanceJobs(params.thesisId);
+      const currentJob = jobs[params.decreeType];
+      const maxRetries = currentJob?.max_retries || SK_KOP_MAX_RETRIES;
+
+      if (
+        !params.forceRetry &&
+        currentJob &&
+        currentJob.status === 'failed' &&
+        currentJob.data_hash === eligibility.data_hash &&
+        currentJob.retry_count >= maxRetries
+      ) {
+        const cappedState: SkKopIssuanceState = {
+          status: 'failed',
+          error: currentJob.last_error || 'Batas percobaan otomatis tercapai. Silakan coba ulang secara manual.',
+          failedAt: currentJob.failed_at,
+          retryCount: currentJob.retry_count,
+          maxRetries,
+          nextRetryAt: currentJob.next_retry_at,
+          storagePath: currentJob.storage_path,
+        };
+        emit(cappedState);
+        return { data: missingFileRecovery ? null : latest, eligibility, state: cappedState, error: cappedState.error };
+      }
+
+      // Transition immediately to Sedang Diproses
+      const processingState: SkKopIssuanceState = {
+        status: 'processing',
+        error: null,
+        failedAt: null,
+        retryCount: params.forceRetry ? 0 : currentJob?.retry_count || 0,
+        maxRetries,
+        nextRetryAt: null,
+        storagePath: null,
+      };
+      emit(processingState);
+      await recordSkKopJobStatus({
+        thesisId: params.thesisId,
+        decreeType: params.decreeType,
+        status: 'processing',
+        dataHash: eligibility.data_hash,
+        resetRetry: Boolean(params.forceRetry),
+      });
+
+      // Bounded automatic retry loop (up to 2 immediate attempts with brief backoff)
+      let lastError: string | null = null;
+      let issued: OfficialDecree | null = null;
+      const immediateTries = 2;
+
+      for (let i = 0; i < immediateTries; i += 1) {
+        try {
+          const res = await issueOfficialDecree({
+            thesisId: params.thesisId,
+            decreeType: params.decreeType,
+            actorProfileId: params.actorProfileId || null,
+            isAdminAction: params.isAdminAction ?? false,
+            notifyStudent: true,
+            allowMissingFileRecovery: missingFileRecovery,
+          });
+          if (res.data) {
+            issued = res.data;
+            lastError = null;
+            break;
+          }
+          lastError = res.error || 'Gagal menyimpan file PDF SK KOP.';
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : 'Terjadi kesalahan saat membuat PDF SK KOP.';
+        }
+
+        if (i < immediateTries - 1) {
+          await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+        }
+      }
+
+      if (issued) {
+        const issuedState: SkKopIssuanceState = {
+          status: 'issued',
+          error: null,
+          failedAt: null,
+          retryCount: 0,
+          maxRetries,
+          nextRetryAt: null,
+          storagePath: issued.file_path,
+        };
+        await recordSkKopJobStatus({
+          thesisId: params.thesisId,
+          decreeType: params.decreeType,
+          status: 'issued',
+          dataHash: eligibility.data_hash,
+          storagePath: issued.file_path,
+          decreeId: issued.id,
+        });
+        emit(issuedState);
+        return { data: issued, eligibility, state: issuedState, error: null };
+      }
+
+      const failedAt = new Date().toISOString();
+      const updatedJob = await recordSkKopJobStatus({
+        thesisId: params.thesisId,
+        decreeType: params.decreeType,
+        status: 'failed',
+        dataHash: eligibility.data_hash,
+        error: lastError,
+      });
+
+      const nextRetryCount = updatedJob?.retry_count ?? (currentJob?.retry_count || 0) + 1;
+      await logActivity(`failed_${params.decreeType}`, 'official_decrees', params.thesisId, {
+        decree_type: params.decreeType,
+        error: lastError,
+        retry_count: nextRetryCount,
+      });
+
+      const failState: SkKopIssuanceState = {
+        status: 'failed',
+        error: lastError || 'Gagal menerbitkan PDF SK KOP secara otomatis.',
+        failedAt: updatedJob?.failed_at || failedAt,
+        retryCount: nextRetryCount,
+        maxRetries,
+        nextRetryAt: updatedJob?.next_retry_at || null,
+        storagePath: null,
+      };
+      emit(failState);
+      return { data: null, eligibility, state: failState, error: failState.error };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Kesalahan tidak terduga saat memproses SK KOP.';
+      const failState: SkKopIssuanceState = {
+        status: 'failed',
+        error: msg,
+        failedAt: new Date().toISOString(),
+        retryCount: 1,
+        maxRetries: SK_KOP_MAX_RETRIES,
+        nextRetryAt: null,
+        storagePath: null,
+      };
+      emit(failState);
+      return { data: null, eligibility: null, state: failState, error: msg };
+    } finally {
+      inFlightSkKopMap.delete(lockKey);
+    }
+  };
+
+  const promise = run();
+  inFlightSkKopMap.set(lockKey, promise);
+  return promise;
+}
+
 export async function downloadDecreePdf(decree: OfficialDecree): Promise<{ error: string | null }> {
   const { data: blob, error } = await supabase.storage
     .from(decree.bucket_name || 'official-decrees')
@@ -713,7 +1304,7 @@ export async function downloadDecreePdf(decree: OfficialDecree): Promise<{ error
   const pdfBlob = new Blob([blob], { type: 'application/pdf' });
   const objectUrl = URL.createObjectURL(pdfBlob);
   const anchor = document.createElement('a');
-  const docPrefix = decree.decree_type === 'sk_pembimbing' ? 'SK Pembimbing' : 'SK Penguji';
+  const docPrefix = getDecreeLabel(decree.decree_type).replace(/\s+–\s+/g, ' ');
   const studentName = sanitizeReadableFileName(decree.snapshot_data?.student_name || '');
   const cleanDownloadName = studentName
     ? `${docPrefix} - ${studentName}.pdf`
@@ -727,5 +1318,43 @@ export async function downloadDecreePdf(decree: OfficialDecree): Promise<{ error
   anchor.click();
   document.body.removeChild(anchor);
   setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+  return { error: null };
+}
+
+export async function printDecreePdf(decree: OfficialDecree): Promise<{ error: string | null }> {
+  const { data: blob, error } = await supabase.storage
+    .from(decree.bucket_name || 'official-decrees')
+    .download(decree.file_path);
+
+  if (error || !blob) {
+    return { error: error?.message || 'Gagal memuat file PDF untuk dicetak.' };
+  }
+
+  const pdfBlob = new Blob([blob], { type: 'application/pdf' });
+  const objectUrl = URL.createObjectURL(pdfBlob);
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  iframe.src = objectUrl;
+
+  iframe.onload = () => {
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } catch {
+      // ignore sandbox print restrictions gracefully
+    } finally {
+      setTimeout(() => {
+        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+        URL.revokeObjectURL(objectUrl);
+      }, 60000);
+    }
+  };
+
+  document.body.appendChild(iframe);
   return { error: null };
 }

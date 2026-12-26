@@ -18,6 +18,7 @@ import { Modal } from '../../components/ui/Modal';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+import { ensureSkKopDecreeIfEligible } from '../../lib/decreeService';
 import { logActivity, sendNotification, supabase } from '../../lib/supabase';
 import {
   CHAPTER_TITLES,
@@ -244,17 +245,36 @@ export function ChapterReviewPage() {
       }),
     ]);
 
+    let skIssuedMsg = '';
+    let skErrorMsg: string | null = null;
+    if (isConfirmedDecision) {
+      const autoSk = await ensureSkKopDecreeIfEligible({
+        thesisId: reviewItem.thesis_id,
+        decreeType: 'sk_progres_bab',
+        actorProfileId: profile.id,
+        isAdminAction: false,
+      });
+      if (autoSk.data) {
+        skIssuedMsg = ' — SK KOP Progres Tugas Akhir Per Bab otomatis diterbitkan!';
+      } else if (autoSk.error && autoSk.eligibility?.eligible) {
+        skErrorMsg = autoSk.error;
+      }
+    }
+
     setSaving(false);
     setReviewItem(null);
     setFeedback('');
     showToast(
       isConfirmedDecision
         ? nextChapterTitle
-          ? `${chapterTitle} dikonfirmasi & ${nextChapterTitle} otomatis dibuka`
-          : `${chapterTitle} berhasil dikonfirmasi`
+          ? `${chapterTitle} dikonfirmasi & ${nextChapterTitle} otomatis dibuka${skIssuedMsg}`
+          : `${chapterTitle} berhasil dikonfirmasi${skIssuedMsg}`
         : 'Status pemeriksaan bab diperbarui',
       'success'
     );
+    if (skErrorMsg) {
+      showToast('Penerbitan otomatis SK KOP perlu dicoba ulang', 'warning', skErrorMsg);
+    }
     loadData({ silent: true });
   };
 

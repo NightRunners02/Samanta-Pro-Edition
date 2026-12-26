@@ -22,14 +22,20 @@ import {
 } from 'recharts';
 import { GraduationCertificateSection } from '../../components/student/GraduationCertificateSection';
 import { GuidanceProgressPanel } from '../../components/student/GuidanceProgressPanel';
+import { SkKopProgressGuidanceSection, type SkKopAutoType } from '../../components/student/SkKopProgressGuidanceSection';
 import { SupportingDecreesSection } from '../../components/student/SupportingDecreesSection';
 import { CardGridSkeleton } from '../../components/ui/Skeleton';
 import { PLAGIARISM_STATUS_LABELS, StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
+import { useToast } from '../../contexts/ToastContext';
 import {
   ensureInitialDecreeIfEligible,
+  ensureSkKopDecreeIfEligible,
+  evaluateSkKopEligibility,
   isExaminerDecreeEligible,
   isSupervisorDecreeEligible,
+  loadSkKopIssuanceJobs,
+  mapJobToIssuanceState,
   syncCompletedExamSchedules,
 } from '../../lib/decreeService';
 import { supabase } from '../../lib/supabase';
@@ -54,6 +60,8 @@ import type {
   GraduationRecord,
   OfficialDecree,
   PlagiarismCheck,
+  SkKopEligibilityResult,
+  SkKopIssuanceState,
   SupervisionSession,
   ThesisDocument,
   ThesisProgress,
@@ -77,6 +85,7 @@ type StepState =
 
 export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
   const { profile, activePeriod } = useAuth();
+  const { showToast } = useToast();
   const [loading, setLoading] = useState(true);
   const [thesis, setThesis] = useState<ThesisSubmission | null>(null);
   const [supervisors, setSupervisors] = useState<ThesisSupervisor[]>([]);
@@ -92,9 +101,18 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
   const [graduation, setGraduation] = useState<GraduationRecord | null>(null);
   const [certificates, setCertificates] = useState<GraduationCertificate[]>([]);
   const [decrees, setDecrees] = useState<OfficialDecree[]>([]);
+  const [skKopEligibility, setSkKopEligibility] = useState<{
+    sk_progres_bab?: SkKopEligibilityResult | null;
+    sk_bimbingan?: SkKopEligibilityResult | null;
+  }>({});
+  const [skKopIssuanceStates, setSkKopIssuanceStates] = useState<
+    Partial<Record<SkKopAutoType, SkKopIssuanceState | null>>
+  >({});
+  const [skKopEligibilityError, setSkKopEligibilityError] = useState<string | null>(null);
   const [defenseExaminers, setDefenseExaminers] = useState<ExaminerAssignment[]>([]);
   const [generatingDecreeType, setGeneratingDecreeType] = useState<DecreeType | null>(null);
   const bootstrappedRef = useRef<Record<string, boolean>>({});
+  const attemptedSkKopRef = useRef<Record<string, { inFlight: boolean; done: boolean }>>({});
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [activities, setActivities] = useState<ActivityLog[]>([]);
 
@@ -160,6 +178,8 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
         { data: certData },
         { data: decreeData },
         { data: examinerData },
+        eligData,
+        skJobsMap,
       ] = await Promise.all([
         supabase
           .from('thesis_supervisors')
@@ -222,6 +242,8 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
           .from('examiner_assignments')
           .select('*')
           .eq('thesis_id', currentThesis.id),
+        evaluateSkKopEligibility(currentThesis.id),
+        loadSkKopIssuanceJobs(currentThesis.id),
       ]);
 
       const loadedDocs = (docsData || []) as ThesisDocument[];
@@ -237,6 +259,26 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
       setCertificates((certData || []) as GraduationCertificate[]);
       setDecrees((decreeData || []) as OfficialDecree[]);
       setDefenseExaminers((examinerData || []) as ExaminerAssignment[]);
+      if (eligData.error) {
+        setSkKopEligibilityError(eligData.error);
+        setSkKopEligibility({});
+      } else {
+        setSkKopEligibilityError(null);
+        setSkKopEligibility({
+          sk_progres_bab: eligData.sk_progres_bab || null,
+          sk_bimbingan: eligData.sk_bimbingan || null,
+        });
+      }
+      setSkKopIssuanceStates((prev) => ({
+        sk_progres_bab:
+          prev.sk_progres_bab?.status === 'processing'
+            ? prev.sk_progres_bab
+            : mapJobToIssuanceState(skJobsMap.sk_progres_bab),
+        sk_bimbingan:
+          prev.sk_bimbingan?.status === 'processing'
+            ? prev.sk_bimbingan
+            : mapJobToIssuanceState(skJobsMap.sk_bimbingan),
+      }));
 
       const docIds = loadedDocs.map((d) => d.id);
       if (docIds.length > 0) {
@@ -256,6 +298,9 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
       setThesisRevision(null);
       setCertificates([]);
       setDecrees([]);
+      setSkKopEligibility({});
+      setSkKopIssuanceStates({});
+      setSkKopEligibilityError(null);
       setDefenseExaminers([]);
     }
 
@@ -283,6 +328,7 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'graduation_records', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'graduation_certificates', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'official_decrees', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'sk_kop_issuance_jobs', filter: `student_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${profile.id}` }, () => loadAll({ silent: true }))
       .subscribe();
 
@@ -315,6 +361,42 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
     [thesis, defense, latestDefenseSchedule, defenseExaminers]
   );
 
+  const handleRetrySkKop = useCallback(
+    async (type: SkKopAutoType) => {
+      if (!thesis) return;
+      const elig = skKopEligibility[type];
+      if (elig?.data_hash) {
+        delete attemptedSkKopRef.current[`${thesis.id}:${type}:${elig.data_hash}`];
+      }
+      setGeneratingDecreeType(type);
+      const result = await ensureSkKopDecreeIfEligible({
+        thesisId: thesis.id,
+        decreeType: type,
+        actorProfileId: profile?.id || null,
+        isAdminAction: false,
+        forceRetry: true,
+        onStatusChange: (nextState) => {
+          setSkKopIssuanceStates((prev) => ({ ...prev, [type]: nextState }));
+        },
+      });
+      setGeneratingDecreeType(null);
+      if (result.data) {
+        const created = result.data;
+        setDecrees((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+        showToast(
+          type === 'sk_progres_bab'
+            ? 'SK KOP Progres Tugas Akhir Per Bab berhasil diterbitkan'
+            : 'SK KOP Bimbingan TA berhasil diterbitkan',
+          'success'
+        );
+        loadAll({ silent: true });
+      } else if (result.error) {
+        showToast('Penerbitan SK KOP gagal', 'error', result.error);
+      }
+    },
+    [thesis, skKopEligibility, profile?.id, showToast, loadAll]
+  );
+
   // Automatically generate & archive initial PDF when workflow requirements are satisfied
   useEffect(() => {
     if (loading || !thesis) return;
@@ -330,15 +412,22 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
         if (!bootstrappedRef.current[key]) {
           bootstrappedRef.current[key] = true;
           setGeneratingDecreeType('sk_pembimbing');
-          const created = await ensureInitialDecreeIfEligible({
-            thesisId: thesis.id,
-            decreeType: 'sk_pembimbing',
-            actorProfileId: profile?.id || null,
-            isAdminAction: false,
-          });
-          setGeneratingDecreeType(null);
-          if (created) {
-            setDecrees((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+          try {
+            const created = await ensureInitialDecreeIfEligible({
+              thesisId: thesis.id,
+              decreeType: 'sk_pembimbing',
+              actorProfileId: profile?.id || null,
+              isAdminAction: false,
+            });
+            if (created) {
+              setDecrees((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+            } else {
+              bootstrappedRef.current[key] = false;
+            }
+          } catch {
+            bootstrappedRef.current[key] = false;
+          } finally {
+            setGeneratingDecreeType(null);
           }
         }
       }
@@ -348,22 +437,115 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
         if (!bootstrappedRef.current[key]) {
           bootstrappedRef.current[key] = true;
           setGeneratingDecreeType('sk_penguji');
-          const created = await ensureInitialDecreeIfEligible({
+          try {
+            const created = await ensureInitialDecreeIfEligible({
+              thesisId: thesis.id,
+              decreeType: 'sk_penguji',
+              actorProfileId: profile?.id || null,
+              isAdminAction: false,
+            });
+            if (created) {
+              setDecrees((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+            } else {
+              bootstrappedRef.current[key] = false;
+            }
+          } catch {
+            bootstrappedRef.current[key] = false;
+          } finally {
+            setGeneratingDecreeType(null);
+          }
+        }
+      }
+
+      for (const skType of ['sk_progres_bab', 'sk_bimbingan'] as const) {
+        const elig = skKopEligibility[skType];
+        if (!elig?.eligible) continue;
+        const latest = decrees
+          .filter((d) => d.decree_type === skType)
+          .sort((a, b) => b.version_number - a.version_number)
+          .find((d) => d.is_latest);
+        const upToDate =
+          Boolean(latest) &&
+          !latest?.needs_reissue &&
+          latest?.assignment_hash === elig.data_hash;
+        if (upToDate) continue;
+
+        const existingState = skKopIssuanceStates[skType];
+        if (existingState?.status === 'processing') continue;
+        if (existingState?.status === 'failed' && existingState.retryCount >= existingState.maxRetries) {
+          continue;
+        }
+
+        const key = `${thesis.id}:${skType}:${elig.data_hash}`;
+        const tracker = attemptedSkKopRef.current[key];
+        if (tracker?.inFlight || tracker?.done) continue;
+
+        attemptedSkKopRef.current[key] = { inFlight: true, done: false };
+        setGeneratingDecreeType(skType);
+        try {
+          const result = await ensureSkKopDecreeIfEligible({
             thesisId: thesis.id,
-            decreeType: 'sk_penguji',
+            decreeType: skType,
             actorProfileId: profile?.id || null,
             isAdminAction: false,
+            onStatusChange: (nextState) => {
+              setSkKopIssuanceStates((prev) => ({ ...prev, [skType]: nextState }));
+            },
           });
-          setGeneratingDecreeType(null);
-          if (created) {
+          if (result.data) {
+            const created = result.data;
+            attemptedSkKopRef.current[key] = { inFlight: false, done: true };
             setDecrees((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+            showToast(
+              skType === 'sk_progres_bab'
+                ? 'SK KOP Progres Tugas Akhir Per Bab berhasil diterbitkan otomatis'
+                : 'SK KOP Bimbingan TA berhasil diterbitkan otomatis',
+              'success'
+            );
+          } else {
+            attemptedSkKopRef.current[key] = {
+              inFlight: false,
+              done: true,
+            };
+            if (result.error) {
+              showToast('Penerbitan SK KOP otomatis gagal', 'error', result.error);
+            }
           }
+        } catch (err) {
+          attemptedSkKopRef.current[key] = { inFlight: false, done: true };
+          const msg = err instanceof Error ? err.message : 'Terjadi kesalahan saat menerbitkan SK KOP.';
+          setSkKopIssuanceStates((prev) => ({
+            ...prev,
+            [skType]: {
+              status: 'failed',
+              error: msg,
+              failedAt: new Date().toISOString(),
+              retryCount: 1,
+              maxRetries: 3,
+              nextRetryAt: null,
+              storagePath: null,
+            },
+          }));
+          showToast('Penerbitan SK KOP otomatis gagal', 'error', msg);
+        } finally {
+          setGeneratingDecreeType(null);
         }
       }
     };
 
     runBootstrap();
-  }, [loading, thesis, decrees, supervisorDecreeEligible, examinerDecreeEligible, profile?.id]);
+  }, [
+    loading,
+    thesis,
+    decrees,
+    supervisorDecreeEligible,
+    examinerDecreeEligible,
+    skKopEligibility,
+    skKopIssuanceStates,
+    latestDefenseSchedule,
+    profile?.id,
+    showToast,
+  ]);
 
   const approvedChaptersCount = chapters.filter((c) => isChapterConfirmed(c.status)).length;
   const pendingRevisionsCount = chapters.filter((c) => c.status === 'needs_revision').length;
@@ -708,6 +890,18 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
         supervisorEligible={supervisorDecreeEligible}
         examinerEligible={examinerDecreeEligible}
         generatingType={generatingDecreeType}
+      />
+
+      {/* SK KOP Otomatis: Progres Tugas Akhir Per Bab & Bimbingan TA */}
+      <SkKopProgressGuidanceSection
+        thesis={thesis}
+        studentProfile={profile}
+        decrees={decrees}
+        eligibility={skKopEligibility}
+        issuanceStates={skKopIssuanceStates}
+        generatingType={generatingDecreeType}
+        eligibilityError={skKopEligibilityError}
+        onRetry={handleRetrySkKop}
       />
 
       {/* Sertifikat Kelulusan */}

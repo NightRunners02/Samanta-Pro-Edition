@@ -61,16 +61,25 @@ export const PLAGIARISM_STATUS_LABELS: Record<string, string> = {
 };
 
 export const CHAPTER_PROGRESS_STATUS_LABELS: Record<string, string> = {
-  locked: 'Belum Dimulai',
-  not_started: 'Belum Dimulai',
-  active: 'Sedang Dikerjakan',
-  in_progress: 'Sedang Dikerjakan',
-  waiting_review: 'Menunggu Review',
-  waiting_confirmation: 'Menunggu Review',
-  submitted: 'Menunggu Review',
+  locked: 'Belum Dikerjakan',
+  not_started: 'Belum Dikerjakan',
+  active: 'Sedang Direvisi',
+  in_progress: 'Sedang Direvisi',
+  waiting_review: 'Menunggu Pemeriksaan',
+  waiting_confirmation: 'Menunggu Pemeriksaan',
+  submitted: 'Menunggu Pemeriksaan',
   needs_revision: 'Perlu Revisi',
   confirmed: 'Disetujui',
   approved: 'Disetujui',
+};
+
+export const GUIDANCE_STATUS_LABELS: Record<string, string> = {
+  requested: 'Menunggu Persetujuan',
+  scheduled: 'Menunggu Persetujuan',
+  rescheduled: 'Dijadwal Ulang',
+  needs_revision: 'Perlu Revisi',
+  completed: 'Disetujui',
+  rejected: 'Ditolak',
 };
 
 export function StatusBadge({

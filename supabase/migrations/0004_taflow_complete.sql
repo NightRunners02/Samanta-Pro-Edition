@@ -6745,3 +6745,1700 @@ END;
 $$;
 
 GRANT EXECUTE ON FUNCTION public.admin_update_lecturer_quotas(UUID, INTEGER, INTEGER) TO authenticated;
+
+-- ============================================================================
+-- SECTION 12: OTOMATISASI SK KOP PROGRES BAB I–V & BIMBINGAN TA (IDEMPOTENT)
+-- ============================================================================
+
+-- 12.1 Extend official_decrees.decree_type CHECK to support sk_progres_bab & sk_bimbingan
+DO $$
+DECLARE
+  v_conname TEXT;
+BEGIN
+  FOR v_conname IN
+    SELECT c.conname
+    FROM pg_constraint c
+    JOIN pg_class t ON c.conrelid = t.oid
+    JOIN pg_namespace n ON t.relnamespace = n.oid
+    WHERE n.nspname = 'public'
+      AND t.relname = 'official_decrees'
+      AND c.contype = 'c'
+      AND pg_get_constraintdef(c.oid) ILIKE '%decree_type%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.official_decrees DROP CONSTRAINT IF EXISTS %I;', v_conname);
+  END LOOP;
+
+  ALTER TABLE public.official_decrees
+    ADD CONSTRAINT official_decrees_decree_type_check
+    CHECK (decree_type IN ('sk_pembimbing', 'sk_penguji', 'sk_progres_bab', 'sk_bimbingan'));
+END $$;
+
+-- 12.2 Extend supervision_sessions.status CHECK to support needs_revision (preserving existing statuses)
+DO $$
+DECLARE
+  v_conname TEXT;
+BEGIN
+  FOR v_conname IN
+    SELECT c.conname
+    FROM pg_constraint c
+    JOIN pg_class t ON c.conrelid = t.oid
+    JOIN pg_namespace n ON t.relnamespace = n.oid
+    WHERE n.nspname = 'public'
+      AND t.relname = 'supervision_sessions'
+      AND c.contype = 'c'
+      AND pg_get_constraintdef(c.oid) ILIKE '%status%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.supervision_sessions DROP CONSTRAINT IF EXISTS %I;', v_conname);
+  END LOOP;
+
+  ALTER TABLE public.supervision_sessions
+    ADD CONSTRAINT supervision_sessions_status_check
+    CHECK (status IN ('requested', 'scheduled', 'completed', 'rejected', 'rescheduled', 'needs_revision'));
+END $$;
+
+-- 12.3 Internal Database-Authoritative Eligibility Evaluator (for triggers & RPCs)
+CREATE OR REPLACE FUNCTION public._eval_sk_kop_eligibility_internal(
+  p_thesis_id UUID,
+  p_decree_type TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_thesis public.thesis_submissions%ROWTYPE;
+  v_student public.profiles%ROWTYPE;
+  v_program public.programs%ROWTYPE;
+  v_department public.departments%ROWTYPE;
+  v_sup_count INTEGER := 0;
+  v_sup_ids TEXT := '';
+  v_has_student_identity BOOLEAN := FALSE;
+  v_has_thesis_approved BOOLEAN := FALSE;
+  v_has_supervisor BOOLEAN := FALSE;
+  v_missing TEXT[] := ARRAY[]::TEXT[];
+  v_checks JSONB := '[]'::JSONB;
+  v_eligible BOOLEAN := FALSE;
+  v_state TEXT := 'incomplete';
+  v_data_hash TEXT := '';
+
+  -- Chapter progress counters
+  v_ch_total INTEGER := 0;
+  v_ch_uploaded INTEGER := 0;
+  v_ch_approved INTEGER := 0;
+  v_ch_revision INTEGER := 0;
+  v_ch_waiting INTEGER := 0;
+  v_ch_hash_part TEXT := '';
+  v_unapproved_list TEXT := '';
+
+  -- Guidance counters & configured minimum
+  v_min_guidance INTEGER := NULL;
+  v_config_source TEXT := 'Belum Dikonfigurasi';
+  v_req_val TEXT := NULL;
+  v_sess_total INTEGER := 0;
+  v_sess_approved INTEGER := 0;
+  v_sess_waiting INTEGER := 0;
+  v_sess_revision INTEGER := 0;
+  v_sess_rejected INTEGER := 0;
+  v_sess_hash_part TEXT := '';
+BEGIN
+  IF p_decree_type NOT IN ('sk_progres_bab', 'sk_bimbingan') THEN
+    RAISE EXCEPTION 'Tipe SK KOP tidak didukung: %', p_decree_type;
+  END IF;
+
+  SELECT t.* INTO v_thesis
+  FROM public.thesis_submissions t
+  WHERE t.id = p_thesis_id
+  LIMIT 1;
+
+  IF v_thesis.id IS NULL THEN
+    RETURN jsonb_build_object(
+      'decree_type', p_decree_type,
+      'eligible', FALSE,
+      'state', 'incomplete',
+      'missing_requirements', jsonb_build_array('Data tugas akhir belum ditemukan.'),
+      'checks', '[]'::JSONB,
+      'data_hash', '',
+      'metrics', '{}'::JSONB
+    );
+  END IF;
+
+  SELECT p.* INTO v_student
+  FROM public.profiles p
+  WHERE p.id = v_thesis.student_id
+  LIMIT 1;
+
+  SELECT pr.* INTO v_program
+  FROM public.programs pr
+  WHERE pr.id = COALESCE(v_thesis.program_id, v_student.program_id)
+  LIMIT 1;
+
+  IF v_program.id IS NOT NULL THEN
+    SELECT d.* INTO v_department
+    FROM public.departments d
+    WHERE d.id = v_program.department_id
+    LIMIT 1;
+  END IF;
+
+  SELECT
+    COUNT(*)::INTEGER,
+    COALESCE(STRING_AGG(ts.supervisor_role || ':' || ts.lecturer_id::TEXT, '|' ORDER BY ts.supervisor_role, ts.lecturer_id), '')
+  INTO v_sup_count, v_sup_ids
+  FROM public.thesis_supervisors ts
+  WHERE ts.thesis_id = p_thesis_id
+    AND ts.status = 'active';
+
+  v_has_thesis_approved := (v_thesis.status = 'approved' AND NULLIF(TRIM(COALESCE(v_thesis.title, '')), '') IS NOT NULL);
+  v_has_student_identity := (
+    v_student.id IS NOT NULL
+    AND NULLIF(TRIM(COALESCE(v_student.full_name, '')), '') IS NOT NULL
+    AND NULLIF(TRIM(COALESCE(v_student.nim_nip, '')), '') IS NOT NULL
+    AND v_program.id IS NOT NULL
+  );
+  v_has_supervisor := (v_sup_count > 0);
+
+  IF NOT v_has_student_identity THEN
+    v_missing := ARRAY_APPEND(v_missing, 'Identitas mahasiswa (Nama, NIM, dan Program Studi) belum lengkap.');
+  END IF;
+  IF NOT v_has_thesis_approved THEN
+    v_missing := ARRAY_APPEND(v_missing, 'Judul Tugas Akhir belum berstatus disetujui.');
+  END IF;
+  IF NOT v_has_supervisor THEN
+    v_missing := ARRAY_APPEND(v_missing, 'Dosen Pembimbing aktif belum ditetapkan.');
+  END IF;
+
+  IF p_decree_type = 'sk_progres_bab' THEN
+    SELECT
+      COUNT(*) FILTER (WHERE tp.chapter_number BETWEEN 1 AND 5)::INTEGER,
+      COUNT(*) FILTER (WHERE tp.chapter_number BETWEEN 1 AND 5 AND tp.latest_document_id IS NOT NULL)::INTEGER,
+      COUNT(*) FILTER (WHERE tp.chapter_number BETWEEN 1 AND 5 AND tp.status IN ('confirmed', 'approved'))::INTEGER,
+      COUNT(*) FILTER (WHERE tp.chapter_number BETWEEN 1 AND 5 AND tp.status = 'needs_revision')::INTEGER,
+      COUNT(*) FILTER (WHERE tp.chapter_number BETWEEN 1 AND 5 AND tp.status IN ('waiting_review', 'submitted', 'waiting_confirmation'))::INTEGER,
+      COALESCE(
+        STRING_AGG(
+          tp.chapter_number::TEXT || ':' || tp.status || ':' || COALESCE(tp.latest_document_id::TEXT, '-') || ':' || COALESCE(TO_CHAR(tp.approved_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS'), '-'),
+          '|' ORDER BY tp.chapter_number
+        ),
+        ''
+      )
+    INTO v_ch_total, v_ch_uploaded, v_ch_approved, v_ch_revision, v_ch_waiting, v_ch_hash_part
+    FROM public.thesis_progress tp
+    WHERE tp.thesis_id = p_thesis_id;
+
+    SELECT STRING_AGG('BAB ' || num::TEXT, ', ' ORDER BY num)
+    INTO v_unapproved_list
+    FROM generate_series(1, 5) AS num
+    WHERE NOT EXISTS (
+      SELECT 1 FROM public.thesis_progress tp
+      WHERE tp.thesis_id = p_thesis_id
+        AND tp.chapter_number = num
+        AND tp.status IN ('confirmed', 'approved')
+    );
+
+    IF v_ch_approved < 5 THEN
+      v_missing := ARRAY_APPEND(
+        v_missing,
+        format('Seluruh BAB I–V belum disetujui (%s/5 disetujui%s).', v_ch_approved, CASE WHEN v_unapproved_list IS NOT NULL THEN '; belum selesai: ' || v_unapproved_list ELSE '' END)
+      );
+    END IF;
+    IF v_ch_revision > 0 THEN
+      v_missing := ARRAY_APPEND(v_missing, format('Terdapat %s bab yang masih memerlukan revisi dan belum diselesaikan.', v_ch_revision));
+    END IF;
+    IF v_ch_waiting > 0 THEN
+      v_missing := ARRAY_APPEND(v_missing, format('Terdapat %s bab yang masih menunggu pemeriksaan/persetujuan dosen pembimbing.', v_ch_waiting));
+    END IF;
+
+    v_eligible := (
+      v_has_student_identity
+      AND v_has_thesis_approved
+      AND v_has_supervisor
+      AND v_ch_approved = 5
+      AND v_ch_revision = 0
+      AND v_ch_waiting = 0
+    );
+
+    IF v_eligible THEN
+      v_state := 'eligible';
+    ELSIF v_ch_revision > 0 OR v_thesis.status = 'rejected' THEN
+      v_state := 'blocked_error';
+    ELSIF v_ch_waiting > 0 THEN
+      v_state := 'waiting_approval';
+    ELSE
+      v_state := 'incomplete';
+    END IF;
+
+    v_data_hash := MD5(COALESCE(v_thesis.title, '') || '::' || v_sup_ids || '::' || v_ch_hash_part);
+
+    v_checks := jsonb_build_array(
+      jsonb_build_object('key', 'identity', 'label', 'Identitas mahasiswa & program studi lengkap', 'met', v_has_student_identity),
+      jsonb_build_object('key', 'thesis_approved', 'label', 'Judul Tugas Akhir telah disetujui', 'met', v_has_thesis_approved),
+      jsonb_build_object('key', 'supervisor', 'label', 'Dosen pembimbing aktif telah ditetapkan', 'met', v_has_supervisor),
+      jsonb_build_object('key', 'chapters_approved', 'label', format('Seluruh BAB I–V disetujui pembimbing (%s/5)', v_ch_approved), 'met', v_ch_approved = 5),
+      jsonb_build_object('key', 'no_pending_revision', 'label', 'Tidak ada revisi bab yang tertunda', 'met', v_ch_revision = 0),
+      jsonb_build_object('key', 'no_waiting_review', 'label', 'Tidak ada bab yang menunggu pemeriksaan', 'met', v_ch_waiting = 0)
+    );
+
+    RETURN jsonb_build_object(
+      'decree_type', 'sk_progres_bab',
+      'eligible', v_eligible,
+      'state', v_state,
+      'missing_requirements', TO_JSONB(v_missing),
+      'checks', v_checks,
+      'data_hash', v_data_hash,
+      'metrics', jsonb_build_object(
+        'total_chapters', 5,
+        'recorded_chapters', v_ch_total,
+        'uploaded_chapters', v_ch_uploaded,
+        'approved_chapters', v_ch_approved,
+        'revision_chapters', v_ch_revision,
+        'waiting_chapters', v_ch_waiting,
+        'has_supervisor', v_has_supervisor,
+        'supervisor_count', v_sup_count,
+        'faculty_name', v_department.name,
+        'program_name', v_program.name,
+        'dean_configured', (NULLIF(TRIM(COALESCE(v_department.dean_name, '')), '') IS NOT NULL OR v_sup_count > 0)
+      )
+    );
+  ELSE
+    -- sk_bimbingan: Resolve ACTUAL configured minimum guidance sessions from database
+    SELECT NULLIF(TRIM(COALESCE(sr.rule_value, '')), '')
+    INTO v_req_val
+    FROM public.submission_requirements sr
+    WHERE sr.is_active = TRUE
+      AND sr.stage = 'defense_registration'
+      AND sr.rule_key = 'min_guidance'
+      AND (sr.program_id = v_program.id OR sr.program_id IS NULL)
+    ORDER BY (sr.program_id IS NULL) ASC, sr.sort_order ASC
+    LIMIT 1;
+
+    IF v_req_val IS NOT NULL AND v_req_val ~ '^[0-9]+$' THEN
+      v_min_guidance := GREATEST(1, v_req_val::INTEGER);
+      v_config_source := 'Aturan Persyaratan TA (submission_requirements)';
+    ELSIF v_program.min_guidance_sessions IS NOT NULL AND v_program.min_guidance_sessions >= 1 THEN
+      v_min_guidance := v_program.min_guidance_sessions;
+      v_config_source := 'Konfigurasi Program Studi (programs.min_guidance_sessions)';
+    ELSE
+      v_min_guidance := NULL;
+      v_config_source := 'Belum dikonfigurasi oleh Administrator';
+    END IF;
+
+    SELECT
+      COUNT(*)::INTEGER,
+      COUNT(*) FILTER (WHERE ss.status = 'completed')::INTEGER,
+      COUNT(*) FILTER (WHERE ss.status IN ('requested', 'scheduled', 'rescheduled'))::INTEGER,
+      COUNT(*) FILTER (WHERE ss.status = 'needs_revision')::INTEGER,
+      COUNT(*) FILTER (WHERE ss.status = 'rejected')::INTEGER,
+      COALESCE(
+        STRING_AGG(
+          ss.id::TEXT || ':' || ss.status || ':' || COALESCE(ss.scheduled_date::TEXT, '-') || ':' || COALESCE(TO_CHAR(ss.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS'), '-'),
+          '|' ORDER BY ss.scheduled_date ASC, ss.scheduled_time ASC, ss.created_at ASC
+        ),
+        ''
+      )
+    INTO v_sess_total, v_sess_approved, v_sess_waiting, v_sess_revision, v_sess_rejected, v_sess_hash_part
+    FROM public.supervision_sessions ss
+    WHERE ss.thesis_id = p_thesis_id;
+
+    IF v_min_guidance IS NULL THEN
+      v_missing := ARRAY_APPEND(v_missing, 'Ketentuan minimal jumlah bimbingan belum dikonfigurasi oleh administrator.');
+    ELSIF v_sess_approved < v_min_guidance THEN
+      v_missing := ARRAY_APPEND(v_missing, format('Jumlah bimbingan yang disetujui belum memenuhi batas minimal (%s/%s sesi).', v_sess_approved, v_min_guidance));
+    END IF;
+    IF v_sess_total = 0 THEN
+      v_missing := ARRAY_APPEND(v_missing, 'Belum terdapat riwayat sesi bimbingan yang tercatat.');
+    END IF;
+    IF v_sess_waiting > 0 THEN
+      v_missing := ARRAY_APPEND(v_missing, format('Terdapat %s sesi bimbingan yang masih menunggu persetujuan dosen pembimbing.', v_sess_waiting));
+    END IF;
+    IF v_sess_revision > 0 THEN
+      v_missing := ARRAY_APPEND(v_missing, format('Terdapat %s sesi bimbingan berstatus Perlu Revisi yang belum diselesaikan.', v_sess_revision));
+    END IF;
+
+    v_eligible := (
+      v_has_student_identity
+      AND v_has_thesis_approved
+      AND v_has_supervisor
+      AND v_min_guidance IS NOT NULL
+      AND v_sess_total > 0
+      AND v_sess_approved >= v_min_guidance
+      AND v_sess_waiting = 0
+      AND v_sess_revision = 0
+    );
+
+    IF v_eligible THEN
+      v_state := 'eligible';
+    ELSIF v_sess_revision > 0 OR v_thesis.status = 'rejected' OR (v_sess_rejected > 0 AND v_sess_waiting = 0) THEN
+      v_state := 'blocked_error';
+    ELSIF v_sess_waiting > 0 THEN
+      v_state := 'waiting_approval';
+    ELSE
+      v_state := 'incomplete';
+    END IF;
+
+    v_data_hash := MD5(
+      COALESCE(v_thesis.title, '') || '::' ||
+      v_sup_ids || '::' ||
+      COALESCE(v_min_guidance::TEXT, 'null') || '::' ||
+      v_sess_hash_part
+    );
+
+    v_checks := jsonb_build_array(
+      jsonb_build_object('key', 'identity', 'label', 'Identitas mahasiswa & program studi lengkap', 'met', v_has_student_identity),
+      jsonb_build_object('key', 'thesis_approved', 'label', 'Judul Tugas Akhir telah disetujui', 'met', v_has_thesis_approved),
+      jsonb_build_object('key', 'supervisor', 'label', 'Dosen pembimbing aktif telah ditetapkan', 'met', v_has_supervisor),
+      jsonb_build_object(
+        'key', 'min_guidance',
+        'label', CASE WHEN v_min_guidance IS NOT NULL THEN format('Minimal bimbingan disetujui terpenuhi (%s/%s sesi)', v_sess_approved, v_min_guidance) ELSE 'Konfigurasi minimal bimbingan tersedia' END,
+        'met', (v_min_guidance IS NOT NULL AND v_sess_approved >= v_min_guidance)
+      ),
+      jsonb_build_object('key', 'no_waiting', 'label', 'Tidak ada bimbingan menunggu persetujuan', 'met', v_sess_waiting = 0),
+      jsonb_build_object('key', 'no_revision', 'label', 'Tidak ada revisi bimbingan tertunda', 'met', v_sess_revision = 0)
+    );
+
+    RETURN jsonb_build_object(
+      'decree_type', 'sk_bimbingan',
+      'eligible', v_eligible,
+      'state', v_state,
+      'missing_requirements', TO_JSONB(v_missing),
+      'checks', v_checks,
+      'data_hash', v_data_hash,
+      'metrics', jsonb_build_object(
+        'total_sessions', v_sess_total,
+        'approved_sessions', v_sess_approved,
+        'waiting_sessions', v_sess_waiting,
+        'revision_sessions', v_sess_revision,
+        'rejected_sessions', v_sess_rejected,
+        'min_guidance_sessions', v_min_guidance,
+        'config_source', v_config_source,
+        'has_supervisor', v_has_supervisor,
+        'supervisor_count', v_sup_count,
+        'faculty_name', v_department.name,
+        'program_name', v_program.name,
+        'dean_configured', (NULLIF(TRIM(COALESCE(v_department.dean_name, '')), '') IS NOT NULL OR v_sup_count > 0)
+      )
+    );
+  END IF;
+END;
+$$;
+
+-- 12.4 Authorized Public RPC for Student / Supervisor / Admin
+CREATE OR REPLACE FUNCTION public.evaluate_sk_kop_eligibility(
+  p_thesis_id UUID,
+  p_decree_type TEXT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_thesis public.thesis_submissions%ROWTYPE;
+  v_caller UUID := auth.uid();
+  v_allowed BOOLEAN := FALSE;
+BEGIN
+  IF v_caller IS NULL THEN
+    RAISE EXCEPTION 'Autentikasi diperlukan.';
+  END IF;
+
+  SELECT t.* INTO v_thesis
+  FROM public.thesis_submissions t
+  WHERE t.id = p_thesis_id
+  LIMIT 1;
+
+  IF v_thesis.id IS NULL THEN
+    RAISE EXCEPTION 'Data tugas akhir tidak ditemukan.';
+  END IF;
+
+  v_allowed := (
+    v_thesis.student_id = v_caller
+    OR public.is_program_admin()
+    OR public.is_assigned_supervisor(p_thesis_id)
+  );
+
+  IF NOT v_allowed THEN
+    RAISE EXCEPTION 'Unauthorized: Anda tidak memiliki akses ke status SK KOP mahasiswa ini.';
+  END IF;
+
+  IF p_decree_type IS NOT NULL AND TRIM(p_decree_type) <> '' THEN
+    RETURN public._eval_sk_kop_eligibility_internal(p_thesis_id, TRIM(p_decree_type));
+  END IF;
+
+  RETURN jsonb_build_object(
+    'sk_progres_bab', public._eval_sk_kop_eligibility_internal(p_thesis_id, 'sk_progres_bab'),
+    'sk_bimbingan', public._eval_sk_kop_eligibility_internal(p_thesis_id, 'sk_bimbingan')
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.evaluate_sk_kop_eligibility(UUID, TEXT) TO authenticated;
+
+-- 12.5 Update can_student_bootstrap_decree to include sk_progres_bab & sk_bimbingan strictly via DB evaluator
+CREATE OR REPLACE FUNCTION public.can_student_bootstrap_decree(p_thesis_id UUID, p_decree_type TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT CASE
+    WHEN p_decree_type = 'sk_pembimbing' THEN (
+      EXISTS (
+        SELECT 1 FROM public.thesis_submissions t
+        WHERE t.id = p_thesis_id
+          AND t.student_id = auth.uid()
+          AND t.status = 'approved'
+      )
+      AND EXISTS (
+        SELECT 1 FROM public.thesis_supervisors ts
+        WHERE ts.thesis_id = p_thesis_id
+          AND ts.status = 'active'
+      )
+    )
+    WHEN p_decree_type = 'sk_penguji' THEN (
+      EXISTS (
+        SELECT 1 FROM public.thesis_submissions t
+        WHERE t.id = p_thesis_id
+          AND t.student_id = auth.uid()
+          AND t.status = 'approved'
+      )
+      AND EXISTS (
+        SELECT 1
+        FROM public.exam_schedules es
+        JOIN public.examiner_assignments ea ON ea.schedule_id = es.id
+        WHERE es.thesis_id = p_thesis_id
+          AND es.exam_type = 'defense'
+          AND es.status <> 'cancelled'
+      )
+      AND (
+        NOT EXISTS (SELECT 1 FROM public.defense_registrations dr WHERE dr.thesis_id = p_thesis_id)
+        OR EXISTS (
+          SELECT 1 FROM public.defense_registrations dr
+          WHERE dr.thesis_id = p_thesis_id
+            AND dr.status IN ('approved', 'scheduled', 'completed')
+        )
+      )
+    )
+    WHEN p_decree_type IN ('sk_progres_bab', 'sk_bimbingan') THEN (
+      EXISTS (
+        SELECT 1 FROM public.thesis_submissions t
+        WHERE t.id = p_thesis_id
+          AND (
+            t.student_id = auth.uid()
+            OR public.is_assigned_supervisor(p_thesis_id)
+          )
+      )
+      AND COALESCE((public._eval_sk_kop_eligibility_internal(p_thesis_id, p_decree_type)->>'eligible')::BOOLEAN, FALSE)
+    )
+    ELSE FALSE
+  END;
+$$;
+
+-- 12.6 Update save_official_decree: supports all 4 decree types, idempotent auto-issue, audit log & deduplicated student notification
+CREATE OR REPLACE FUNCTION public.save_official_decree(
+  p_thesis_id UUID,
+  p_student_id UUID,
+  p_decree_type TEXT,
+  p_letter_number TEXT,
+  p_issued_date DATE,
+  p_issued_by UUID,
+  p_issuer_name TEXT,
+  p_issuer_title TEXT,
+  p_issuer_nip TEXT,
+  p_institution_name TEXT,
+  p_faculty_name TEXT,
+  p_program_name TEXT,
+  p_version_number INTEGER,
+  p_assignment_hash TEXT,
+  p_snapshot_data JSONB,
+  p_bucket_name TEXT,
+  p_file_path TEXT,
+  p_file_name TEXT,
+  p_file_size BIGINT,
+  p_verification_code TEXT DEFAULT NULL
+)
+RETURNS public.official_decrees
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_is_admin BOOLEAN := public.is_program_admin();
+  v_is_sup BOOLEAN := public.is_assigned_supervisor(p_thesis_id);
+  v_existing public.official_decrees%ROWTYPE;
+  v_inserted public.official_decrees%ROWTYPE;
+  v_faculty_code TEXT;
+  v_year TEXT;
+  v_seq_key TEXT;
+  v_parsed_seq INTEGER := 0;
+  v_clean_letter TEXT := TRIM(COALESCE(p_letter_number, ''));
+  v_clean_verif TEXT := UPPER(TRIM(COALESCE(p_verification_code, '')));
+  v_type_prefix TEXT;
+  v_elig JSONB;
+  v_notif_title TEXT;
+  v_notif_message TEXT;
+  v_actor_name TEXT := 'Sistem Otomatis';
+  v_actor_role TEXT := 'system';
+BEGIN
+  IF p_decree_type NOT IN ('sk_pembimbing', 'sk_penguji', 'sk_progres_bab', 'sk_bimbingan') THEN
+    RAISE EXCEPTION 'Tipe Surat Keputusan tidak valid.';
+  END IF;
+
+  IF p_decree_type IN ('sk_progres_bab', 'sk_bimbingan') THEN
+    -- Strict backend eligibility verification for ALL callers (including auto-bootstrap & supervisor approval)
+    v_elig := public._eval_sk_kop_eligibility_internal(p_thesis_id, p_decree_type);
+    IF NOT COALESCE((v_elig->>'eligible')::BOOLEAN, FALSE) THEN
+      RAISE EXCEPTION 'PERSYARATAN_BELUM_TERPENUHI: SK KOP belum dapat diterbitkan karena masih terdapat persyaratan yang belum selesai.';
+    END IF;
+  END IF;
+
+  IF NOT v_is_admin THEN
+    IF NOT (
+      (p_student_id = auth.uid() OR (p_decree_type IN ('sk_progres_bab', 'sk_bimbingan') AND v_is_sup))
+      AND p_version_number = 1
+      AND public.can_student_bootstrap_decree(p_thesis_id, p_decree_type)
+    ) THEN
+      IF NOT (
+        p_decree_type IN ('sk_progres_bab', 'sk_bimbingan')
+        AND (p_student_id = auth.uid() OR v_is_sup)
+        AND EXISTS (
+          SELECT 1 FROM public.official_decrees od
+          WHERE od.thesis_id = p_thesis_id
+            AND od.decree_type = p_decree_type
+            AND od.is_latest = TRUE
+            AND od.needs_reissue = TRUE
+        )
+      ) THEN
+        RAISE EXCEPTION 'Unauthorized: hanya admin atau alur persetujuan resmi yang dapat menerbitkan Surat Keputusan.';
+      END IF;
+    END IF;
+  END IF;
+
+  v_faculty_code := COALESCE(NULLIF(UPPER(TRIM(p_snapshot_data->>'faculty_code')), ''), 'FT');
+  v_year := TO_CHAR(COALESCE(p_issued_date, CURRENT_DATE), 'YYYY');
+  v_seq_key := format('SK:%s:%s', v_faculty_code, v_year);
+
+  -- Acquire transaction-scoped advisory locks for thesis+type and numbering sequence
+  PERFORM pg_advisory_xact_lock(hashtext('official_decree_' || p_thesis_id::text || '_' || p_decree_type));
+  PERFORM pg_advisory_xact_lock(hashtext('decree_seq_' || v_seq_key));
+
+  -- Idempotency guard: if an active up-to-date decree already exists for this exact hash, return it without duplicate creation
+  SELECT od.* INTO v_existing
+  FROM public.official_decrees od
+  WHERE od.thesis_id = p_thesis_id
+    AND od.decree_type = p_decree_type
+    AND od.is_latest = TRUE
+  ORDER BY od.version_number DESC
+  LIMIT 1;
+
+  IF FOUND AND NOT v_is_admin THEN
+    IF p_version_number = 1 OR (COALESCE(v_existing.needs_reissue, FALSE) = FALSE AND COALESCE(v_existing.assignment_hash, '') = COALESCE(p_assignment_hash, '')) THEN
+      RETURN v_existing;
+    END IF;
+  END IF;
+
+  -- Re-check unique letter_number
+  IF v_clean_letter = '' OR EXISTS (SELECT 1 FROM public.official_decrees od WHERE od.letter_number = v_clean_letter) THEN
+    RAISE EXCEPTION 'LETTER_NUMBER_CONFLICT: Nomor surat % sudah digunakan.', v_clean_letter;
+  END IF;
+
+  v_type_prefix := CASE p_decree_type
+    WHEN 'sk_pembimbing' THEN 'PB'
+    WHEN 'sk_penguji' THEN 'PG'
+    WHEN 'sk_progres_bab' THEN 'BAB'
+    WHEN 'sk_bimbingan' THEN 'BIM'
+    ELSE 'SK'
+  END;
+
+  IF v_clean_verif = '' THEN
+    v_clean_verif := UPPER(
+      SUBSTRING(REPLACE(p_thesis_id::text, '-', ''), 1, 4) || '-' ||
+      v_type_prefix || '-V' ||
+      p_version_number::text || '-' ||
+      UPPER(encode(gen_random_bytes(3), 'hex'))
+    );
+  END IF;
+
+  WHILE EXISTS (SELECT 1 FROM public.official_decrees od WHERE od.verification_code = v_clean_verif) LOOP
+    v_clean_verif := v_clean_verif || '-' || UPPER(encode(gen_random_bytes(2), 'hex'));
+  END LOOP;
+
+  -- Mark prior active decrees as inactive archive (with explicit WHERE clause)
+  UPDATE public.official_decrees od
+  SET is_latest = FALSE,
+      needs_reissue = FALSE,
+      updated_at = NOW()
+  WHERE od.thesis_id = p_thesis_id
+    AND od.decree_type = p_decree_type
+    AND od.is_latest = TRUE;
+
+  INSERT INTO public.official_decrees (
+    thesis_id, student_id, decree_type, letter_number, issued_date, issued_by,
+    issuer_name, issuer_title, issuer_nip, institution_name, faculty_name, program_name,
+    version_number, is_latest, needs_reissue, assignment_hash, snapshot_data,
+    bucket_name, file_path, file_name, file_size, verification_code
+  ) VALUES (
+    p_thesis_id, p_student_id, p_decree_type, v_clean_letter, COALESCE(p_issued_date, CURRENT_DATE), p_issued_by,
+    p_issuer_name, p_issuer_title, p_issuer_nip, p_institution_name, p_faculty_name, p_program_name,
+    p_version_number, TRUE, FALSE, p_assignment_hash, COALESCE(p_snapshot_data, '{}'::jsonb),
+    COALESCE(NULLIF(p_bucket_name, ''), 'official-decrees'), p_file_path, p_file_name, COALESCE(p_file_size, 0),
+    v_clean_verif
+  )
+  RETURNING * INTO v_inserted;
+
+  -- Advance sequence counter ONLY after row is committed into official_decrees
+  BEGIN
+    v_parsed_seq := COALESCE(NULLIF(SPLIT_PART(v_clean_letter, '/', 4), '')::INTEGER, 0);
+  EXCEPTION WHEN OTHERS THEN
+    v_parsed_seq := 0;
+  END;
+
+  INSERT INTO public.decree_number_sequences (sequence_key, last_seq, updated_at)
+  VALUES (v_seq_key, GREATEST(1, v_parsed_seq), NOW())
+  ON CONFLICT (sequence_key) DO UPDATE
+  SET last_seq = GREATEST(public.decree_number_sequences.last_seq + 1, EXCLUDED.last_seq),
+      updated_at = NOW();
+
+  -- Resolve actor metadata for audit trail
+  IF auth.uid() IS NOT NULL THEN
+    SELECT p.full_name, p.role_code INTO v_actor_name, v_actor_role
+    FROM public.profiles p
+    WHERE p.id = auth.uid()
+    LIMIT 1;
+  END IF;
+
+  INSERT INTO public.activity_logs (user_id, actor_name, actor_role, action, entity, entity_id, metadata)
+  VALUES (
+    auth.uid(),
+    COALESCE(v_actor_name, 'Sistem Otomatis'),
+    COALESCE(v_actor_role, 'system'),
+    CASE WHEN p_version_number > 1 THEN 'reissue_' || p_decree_type ELSE 'issue_' || p_decree_type END,
+    'official_decrees',
+    v_inserted.id,
+    jsonb_build_object(
+      'thesis_id', p_thesis_id,
+      'student_id', p_student_id,
+      'decree_type', p_decree_type,
+      'letter_number', v_inserted.letter_number,
+      'verification_code', v_inserted.verification_code,
+      'version_number', v_inserted.version_number
+    )
+  );
+
+  -- Deduplicated automatic notification for sk_progres_bab & sk_bimbingan
+  IF p_decree_type IN ('sk_progres_bab', 'sk_bimbingan') THEN
+    IF p_decree_type = 'sk_progres_bab' THEN
+      v_notif_title := 'SK KOP Progres Tugas Akhir Per Bab Terbit';
+      v_notif_message := 'Seluruh BAB I–V telah disetujui. SK KOP Progres Tugas Akhir Per Bab berhasil diterbitkan.';
+    ELSE
+      v_notif_title := 'SK KOP Bimbingan TA Terbit';
+      v_notif_message := 'Persyaratan Bimbingan TA telah terpenuhi. SK KOP Bimbingan TA berhasil diterbitkan.';
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM public.notifications n
+      WHERE n.user_id = p_student_id
+        AND n.entity_type = 'official_decrees'
+        AND n.entity_id = v_inserted.id
+    ) THEN
+      INSERT INTO public.notifications (user_id, title, message, category, entity_type, entity_id)
+      VALUES (p_student_id, v_notif_title, v_notif_message, 'document', 'official_decrees', v_inserted.id);
+    END IF;
+  END IF;
+
+  RETURN v_inserted;
+END;
+$$;
+
+-- 12.7 Update verify_official_document to recognize sk_progres_bab & sk_bimbingan
+CREATE OR REPLACE FUNCTION public.verify_official_document(p_code TEXT)
+RETURNS TABLE (
+  document_category TEXT,
+  document_number TEXT,
+  document_type TEXT,
+  document_title TEXT,
+  signer_name TEXT,
+  signer_title TEXT,
+  signer_nip TEXT,
+  issued_date DATE,
+  authenticity_status TEXT,
+  status_detail TEXT,
+  verification_code TEXT,
+  version_number INTEGER,
+  institution_name TEXT,
+  faculty_name TEXT,
+  program_name TEXT,
+  subject_name TEXT,
+  subject_nim TEXT,
+  extra_info TEXT,
+  revoked_at TIMESTAMPTZ,
+  revocation_reason TEXT
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_clean TEXT := UPPER(TRIM(COALESCE(p_code, '')));
+BEGIN
+  IF v_clean = '' THEN
+    RETURN;
+  END IF;
+
+  -- 1. Check Graduation Certificates
+  RETURN QUERY
+  SELECT
+    'certificate'::TEXT,
+    gc.certificate_number,
+    gc.certificate_type,
+    ts.title,
+    COALESCE(NULLIF(TRIM(gc.certificate_metadata->>'signatory_name'), ''), NULLIF(TRIM(dept.dean_name), ''), 'Pejabat Akademik Berwenang'),
+    COALESCE(NULLIF(TRIM(gc.certificate_metadata->>'signatory_title'), ''), 'Dekan ' || COALESCE(dept.name, 'Fakultas Akademik')),
+    NULLIF(TRIM(COALESCE(gc.certificate_metadata->>'signatory_nip', dept.dean_nip, '')), ''),
+    gc.issue_date,
+    gc.certificate_status::TEXT,
+    CASE
+      WHEN gc.certificate_status = 'valid' AND gc.is_latest THEN 'Valid — Sertifikat kelulusan resmi aktif dan terverifikasi'
+      WHEN gc.certificate_status = 'valid' AND NOT gc.is_latest THEN 'Arsip resmi — telah digantikan oleh sertifikat versi terbaru'
+      ELSE 'Tidak berlaku — Sertifikat telah dibatalkan oleh Administrator'
+    END::TEXT,
+    gc.verification_code,
+    gc.version,
+    COALESCE(NULLIF(TRIM(gc.certificate_metadata->>'university_name'), ''), 'TAFlow Academic'),
+    COALESCE(NULLIF(TRIM(gc.certificate_metadata->>'faculty_name'), ''), dept.name, 'Fakultas Akademik'),
+    COALESCE(NULLIF(TRIM(gc.certificate_metadata->>'program_name'), ''), prog.name, 'Program Studi'),
+    COALESCE(NULLIF(TRIM(gc.certificate_metadata->>'student_name'), ''), p.full_name),
+    COALESCE(NULLIF(TRIM(gc.certificate_metadata->>'student_nim'), ''), p.nim_nip, '-'),
+    CASE WHEN gc.graduation_date IS NOT NULL THEN 'Tanggal Kelulusan: ' || TO_CHAR(gc.graduation_date, 'DD Mon YYYY') ELSE NULL END,
+    gc.revoked_at,
+    gc.revocation_reason
+  FROM public.graduation_certificates gc
+  JOIN public.profiles p ON p.id = gc.student_id
+  JOIN public.thesis_submissions ts ON ts.id = gc.thesis_submission_id
+  LEFT JOIN public.programs prog ON prog.id = COALESCE(ts.program_id, p.program_id)
+  LEFT JOIN public.departments dept ON dept.id = COALESCE(prog.department_id, p.department_id)
+  WHERE UPPER(TRIM(gc.verification_code)) = v_clean
+     OR UPPER(TRIM(gc.certificate_number)) = v_clean
+  ORDER BY gc.version DESC
+  LIMIT 1;
+
+  IF FOUND THEN
+    RETURN;
+  END IF;
+
+  -- 2. Check Official Decrees (SK Pembimbing, SK Penguji, SK KOP Progres Bab, SK KOP Bimbingan TA)
+  RETURN QUERY
+  SELECT
+    od.decree_type::TEXT,
+    od.letter_number,
+    CASE od.decree_type
+      WHEN 'sk_pembimbing' THEN 'SK Pembimbing Tugas Akhir'
+      WHEN 'sk_penguji' THEN 'SK Penguji Sidang Tugas Akhir'
+      WHEN 'sk_progres_bab' THEN 'SK KOP – Progres Tugas Akhir Per Bab'
+      WHEN 'sk_bimbingan' THEN 'SK KOP – Bimbingan Tugas Akhir'
+      ELSE 'Surat Keputusan Akademik'
+    END::TEXT,
+    COALESCE(NULLIF(od.snapshot_data->>'thesis_title', ''), 'Surat Keputusan Akademik'),
+    od.issuer_name,
+    od.issuer_title,
+    NULLIF(TRIM(COALESCE(od.issuer_nip, '')), ''),
+    od.issued_date,
+    CASE WHEN od.is_latest THEN 'valid' ELSE 'superseded' END::TEXT,
+    CASE
+      WHEN od.is_latest AND NOT COALESCE(od.needs_reissue, FALSE) THEN 'Valid — Surat Keputusan resmi aktif dan terverifikasi'
+      WHEN od.is_latest AND COALESCE(od.needs_reissue, FALSE) THEN 'Valid (Menunggu Pembaruan Data) — Terdapat pembaruan data akademik terbaru'
+      ELSE 'Arsip resmi — telah digantikan oleh penerbitan ulang SK versi terbaru'
+    END::TEXT,
+    COALESCE(od.verification_code, od.letter_number),
+    od.version_number,
+    od.institution_name,
+    od.faculty_name,
+    od.program_name,
+    COALESCE(NULLIF(od.snapshot_data->>'student_name', ''), st.full_name),
+    COALESCE(NULLIF(od.snapshot_data->>'student_nim', ''), st.nim_nip, '-'),
+    NULLIF(CONCAT_WS(' · ', NULLIF(od.snapshot_data->>'period_name', ''), NULLIF(od.snapshot_data->>'academic_year', '')), ''),
+    NULL::TIMESTAMPTZ,
+    NULL::TEXT
+  FROM public.official_decrees od
+  JOIN public.profiles st ON st.id = od.student_id
+  WHERE UPPER(TRIM(COALESCE(od.verification_code, ''))) = v_clean
+     OR UPPER(TRIM(od.letter_number)) = v_clean
+  ORDER BY od.version_number DESC
+  LIMIT 1;
+
+  IF FOUND THEN
+    RETURN;
+  END IF;
+
+  -- 3. Check Academic Reports & Registered Official Verifications
+  RETURN QUERY
+  SELECT
+    dv.document_category,
+    dv.document_number,
+    dv.document_type,
+    dv.document_title,
+    dv.signer_name,
+    dv.signer_title,
+    NULLIF(TRIM(COALESCE(dv.signer_nip, '')), ''),
+    dv.issued_date,
+    dv.authenticity_status,
+    CASE dv.authenticity_status
+      WHEN 'valid' THEN 'Valid — Dokumen laporan akademik resmi terverifikasi'
+      WHEN 'superseded' THEN 'Arsip resmi — telah digantikan oleh versi terbaru'
+      ELSE 'Tidak berlaku — Dokumen telah dibatalkan oleh Administrator'
+    END::TEXT,
+    dv.verification_code,
+    1,
+    dv.institution_name,
+    COALESCE(dv.faculty_name, 'Semua Fakultas'),
+    COALESCE(dv.program_name, 'Semua Program Studi'),
+    NULLIF(TRIM(COALESCE(dv.metadata->>'period_name', '')), ''),
+    NULLIF(TRIM(COALESCE(dv.metadata->>'date_range', '')), ''),
+    NULLIF(TRIM(COALESCE(dv.metadata->>'summary_note', '')), ''),
+    dv.revoked_at,
+    dv.revocation_reason
+  FROM public.document_verifications dv
+  WHERE UPPER(TRIM(dv.verification_code)) = v_clean
+     OR UPPER(TRIM(dv.document_number)) = v_clean
+  ORDER BY dv.created_at DESC
+  LIMIT 1;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.verify_official_document(TEXT) TO anon, authenticated;
+
+-- 12.8 Updated RLS for official_decrees & Storage Bucket official-decrees
+DROP POLICY IF EXISTS "official_decrees_select" ON public.official_decrees;
+CREATE POLICY "official_decrees_select" ON public.official_decrees FOR SELECT USING (
+  student_id = auth.uid()
+  OR public.is_program_admin()
+  OR public.is_assigned_supervisor(official_decrees.thesis_id)
+);
+
+DROP POLICY IF EXISTS "official_decrees_insert" ON public.official_decrees;
+CREATE POLICY "official_decrees_insert" ON public.official_decrees FOR INSERT WITH CHECK (
+  public.is_program_admin()
+  OR (
+    (
+      student_id = auth.uid()
+      OR (
+        decree_type IN ('sk_progres_bab', 'sk_bimbingan')
+        AND public.is_assigned_supervisor(official_decrees.thesis_id)
+      )
+    )
+    AND version_number = 1
+    AND is_latest = TRUE
+    AND NOT EXISTS (
+      SELECT 1 FROM public.official_decrees od
+      WHERE od.thesis_id = official_decrees.thesis_id
+        AND od.decree_type = official_decrees.decree_type
+    )
+    AND public.can_student_bootstrap_decree(official_decrees.thesis_id, official_decrees.decree_type)
+  )
+);
+
+DROP POLICY IF EXISTS "storage_authenticated_upload" ON storage.objects;
+CREATE POLICY "storage_authenticated_upload"
+ON storage.objects FOR INSERT
+TO authenticated
+WITH CHECK (
+  (
+    bucket_id = 'graduation-certificates'
+    AND public.is_program_admin()
+  )
+  OR (
+    bucket_id = 'official-decrees'
+    AND (
+      (storage.foldername(name))[1] = auth.uid()::text
+      OR public.is_program_admin()
+      OR (
+        (storage.foldername(name))[2] IN ('sk_progres_bab', 'sk_bimbingan')
+        AND EXISTS (
+          SELECT 1 FROM public.thesis_supervisors ts
+          WHERE ts.student_id::text = (storage.foldername(name))[1]
+            AND ts.lecturer_id = auth.uid()
+            AND ts.status = 'active'
+        )
+      )
+    )
+  )
+  OR (
+    bucket_id IN (
+      'avatars', 'thesis-documents', 'thesis-proposals',
+      'seminar-documents', 'defense-documents', 'plagiarism-documents', 'graduation-documents'
+    )
+    AND (
+      (storage.foldername(name))[1] = auth.uid()::text
+      OR public.is_program_admin()
+    )
+  )
+);
+
+DROP POLICY IF EXISTS "storage_authenticated_read" ON storage.objects;
+CREATE POLICY "storage_authenticated_read"
+ON storage.objects FOR SELECT
+TO authenticated
+USING (
+  (
+    bucket_id = 'official-decrees'
+    AND (
+      (storage.foldername(name))[1] = auth.uid()::text
+      OR public.is_program_admin()
+      OR EXISTS (
+        SELECT 1 FROM public.official_decrees od
+        WHERE od.bucket_name = 'official-decrees'
+          AND od.file_path = storage.objects.name
+          AND public.is_assigned_supervisor(od.thesis_id)
+      )
+    )
+  )
+  OR (
+    bucket_id = 'graduation-certificates'
+    AND (
+      (storage.foldername(name))[1] = auth.uid()::text
+      OR public.is_program_admin()
+    )
+  )
+  OR (
+    bucket_id IN (
+      'avatars', 'thesis-documents', 'thesis-proposals',
+      'seminar-documents', 'defense-documents', 'plagiarism-documents', 'graduation-documents'
+    )
+    AND (
+      (storage.foldername(name))[1] = auth.uid()::text
+      OR public.is_program_admin()
+      OR public.is_lecturer()
+      OR bucket_id = 'avatars'
+    )
+  )
+);
+
+-- 12.9 Automatic Re-evaluation Trigger Helper (marks drift/reissue & sends deduplicated pending alerts)
+CREATE OR REPLACE FUNCTION public.handle_sk_kop_auto_check(
+  p_thesis_id UUID,
+  p_decree_type TEXT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_thesis public.thesis_submissions%ROWTYPE;
+  v_eval JSONB;
+  v_eligible BOOLEAN;
+  v_hash TEXT;
+  v_latest public.official_decrees%ROWTYPE;
+  v_pending_category TEXT;
+  v_pending_title TEXT;
+  v_pending_message TEXT;
+BEGIN
+  IF p_thesis_id IS NULL OR p_decree_type NOT IN ('sk_progres_bab', 'sk_bimbingan') THEN
+    RETURN;
+  END IF;
+
+  SELECT t.* INTO v_thesis FROM public.thesis_submissions t WHERE t.id = p_thesis_id LIMIT 1;
+  IF v_thesis.id IS NULL THEN
+    RETURN;
+  END IF;
+
+  v_eval := public._eval_sk_kop_eligibility_internal(p_thesis_id, p_decree_type);
+  v_eligible := COALESCE((v_eval->>'eligible')::BOOLEAN, FALSE);
+  v_hash := COALESCE(v_eval->>'data_hash', '');
+
+  SELECT od.* INTO v_latest
+  FROM public.official_decrees od
+  WHERE od.thesis_id = p_thesis_id
+    AND od.decree_type = p_decree_type
+    AND od.is_latest = TRUE
+  ORDER BY od.version_number DESC
+  LIMIT 1;
+
+  IF v_latest.id IS NOT NULL THEN
+    IF (NOT v_eligible) OR (COALESCE(v_latest.assignment_hash, '') <> v_hash) THEN
+      IF NOT COALESCE(v_latest.needs_reissue, FALSE) THEN
+        UPDATE public.official_decrees
+        SET needs_reissue = TRUE, updated_at = NOW()
+        WHERE id = v_latest.id;
+
+        INSERT INTO public.activity_logs (user_id, actor_name, actor_role, action, entity, entity_id, metadata)
+        VALUES (
+          auth.uid(),
+          'Sistem Otomatis',
+          'system',
+          'mark_reissue_' || p_decree_type,
+          'official_decrees',
+          v_latest.id,
+          jsonb_build_object('thesis_id', p_thesis_id, 'eligible', v_eligible)
+        );
+      END IF;
+    END IF;
+  ELSIF NOT v_eligible AND v_thesis.status = 'approved' THEN
+    -- Send deduplicated pending notification at most once while hash changes / unread
+    v_pending_category := 'sk_kop_pending_' || p_decree_type;
+    v_pending_title := CASE p_decree_type
+      WHEN 'sk_progres_bab' THEN 'SK KOP Progres Bab Belum Dapat Diterbitkan'
+      ELSE 'SK KOP Bimbingan TA Belum Dapat Diterbitkan'
+    END;
+    v_pending_message := 'SK KOP belum dapat diterbitkan. Masih terdapat persyaratan yang harus diselesaikan.';
+
+    IF NOT EXISTS (
+      SELECT 1 FROM public.notifications n
+      WHERE n.user_id = v_thesis.student_id
+        AND n.category = v_pending_category
+        AND n.entity_type = 'thesis_submissions'
+        AND n.entity_id = p_thesis_id
+    ) THEN
+      -- Only notify once the student has started uploading chapters or guidance sessions
+      IF (p_decree_type = 'sk_progres_bab' AND EXISTS (SELECT 1 FROM public.thesis_progress tp WHERE tp.thesis_id = p_thesis_id AND tp.submitted_at IS NOT NULL))
+         OR (p_decree_type = 'sk_bimbingan' AND EXISTS (SELECT 1 FROM public.supervision_sessions ss WHERE ss.thesis_id = p_thesis_id)) THEN
+        INSERT INTO public.notifications (user_id, title, message, category, entity_type, entity_id)
+        VALUES (v_thesis.student_id, v_pending_title, v_pending_message, v_pending_category, 'thesis_submissions', p_thesis_id);
+      END IF;
+    END IF;
+  END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.trg_fn_sk_kop_from_progress()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+BEGIN
+  PERFORM public.handle_sk_kop_auto_check(COALESCE(NEW.thesis_id, OLD.thesis_id), 'sk_progres_bab');
+  RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_sk_kop_from_progress ON public.thesis_progress;
+CREATE TRIGGER trg_sk_kop_from_progress
+  AFTER INSERT OR UPDATE OF status, latest_document_id, approved_at, feedback OR DELETE ON public.thesis_progress
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_sk_kop_from_progress();
+
+CREATE OR REPLACE FUNCTION public.trg_fn_sk_kop_from_guidance()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+BEGIN
+  PERFORM public.handle_sk_kop_auto_check(COALESCE(NEW.thesis_id, OLD.thesis_id), 'sk_bimbingan');
+  RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_sk_kop_from_guidance ON public.supervision_sessions;
+CREATE TRIGGER trg_sk_kop_from_guidance
+  AFTER INSERT OR UPDATE OF status, scheduled_date, topic, lecturer_notes OR DELETE ON public.supervision_sessions
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_sk_kop_from_guidance();
+
+CREATE OR REPLACE FUNCTION public.trg_fn_sk_kop_from_thesis()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+BEGIN
+  PERFORM public.handle_sk_kop_auto_check(NEW.id, 'sk_progres_bab');
+  PERFORM public.handle_sk_kop_auto_check(NEW.id, 'sk_bimbingan');
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_sk_kop_from_thesis ON public.thesis_submissions;
+CREATE TRIGGER trg_sk_kop_from_thesis
+  AFTER UPDATE OF status, title ON public.thesis_submissions
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_sk_kop_from_thesis();
+
+CREATE OR REPLACE FUNCTION public.trg_fn_sk_kop_from_supervisors()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+BEGIN
+  PERFORM public.handle_sk_kop_auto_check(COALESCE(NEW.thesis_id, OLD.thesis_id), 'sk_progres_bab');
+  PERFORM public.handle_sk_kop_auto_check(COALESCE(NEW.thesis_id, OLD.thesis_id), 'sk_bimbingan');
+  RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_sk_kop_from_supervisors ON public.thesis_supervisors;
+CREATE TRIGGER trg_sk_kop_from_supervisors
+  AFTER INSERT OR UPDATE OF status, lecturer_id, supervisor_role OR DELETE ON public.thesis_supervisors
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_sk_kop_from_supervisors();
+
+CREATE OR REPLACE FUNCTION public.trg_fn_sk_kop_from_program_cfg()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE
+  v_tid UUID;
+BEGIN
+  IF NEW.min_guidance_sessions IS DISTINCT FROM OLD.min_guidance_sessions THEN
+    FOR v_tid IN
+      SELECT t.id FROM public.thesis_submissions t
+      WHERE t.program_id = NEW.id AND t.status = 'approved'
+    LOOP
+      PERFORM public.handle_sk_kop_auto_check(v_tid, 'sk_bimbingan');
+    END LOOP;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_sk_kop_from_program_cfg ON public.programs;
+CREATE TRIGGER trg_sk_kop_from_program_cfg
+  AFTER UPDATE OF min_guidance_sessions ON public.programs
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_sk_kop_from_program_cfg();
+
+CREATE OR REPLACE FUNCTION public.trg_fn_sk_kop_from_requirements()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE
+  v_rule_key TEXT := COALESCE(NEW.rule_key, OLD.rule_key);
+  v_prog_id UUID := COALESCE(NEW.program_id, OLD.program_id);
+  v_tid UUID;
+BEGIN
+  IF v_rule_key = 'min_guidance' THEN
+    FOR v_tid IN
+      SELECT t.id FROM public.thesis_submissions t
+      WHERE t.status = 'approved'
+        AND (v_prog_id IS NULL OR t.program_id = v_prog_id)
+    LOOP
+      PERFORM public.handle_sk_kop_auto_check(v_tid, 'sk_bimbingan');
+    END LOOP;
+  END IF;
+  RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_sk_kop_from_requirements ON public.submission_requirements;
+CREATE TRIGGER trg_sk_kop_from_requirements
+  AFTER INSERT OR UPDATE OR DELETE ON public.submission_requirements
+  FOR EACH ROW EXECUTE FUNCTION public.trg_fn_sk_kop_from_requirements();
+
+-- ============================================================================
+-- SECTION 13: SK KOP ISSUANCE JOBS, RETRY TRACKING & STUCK-JOB RECOVERY
+-- ============================================================================
+
+-- 13.1 Persistent tracking table for 5-state SK KOP lifecycle
+CREATE TABLE IF NOT EXISTS public.sk_kop_issuance_jobs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  thesis_id UUID NOT NULL REFERENCES public.thesis_submissions(id) ON DELETE CASCADE,
+  student_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  decree_type TEXT NOT NULL CHECK (decree_type IN ('sk_progres_bab', 'sk_bimbingan')),
+  period_key TEXT NOT NULL DEFAULT 'default',
+  status TEXT NOT NULL DEFAULT 'not_eligible'
+    CHECK (status IN ('not_eligible', 'eligible', 'processing', 'issued', 'failed')),
+  data_hash TEXT,
+  retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+  max_retries INTEGER NOT NULL DEFAULT 3 CHECK (max_retries >= 1),
+  last_error TEXT,
+  failed_at TIMESTAMPTZ,
+  next_retry_at TIMESTAMPTZ,
+  storage_path TEXT,
+  decree_id UUID REFERENCES public.official_decrees(id) ON DELETE SET NULL,
+  last_checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  issued_at TIMESTAMPTZ,
+  admin_notified_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_sk_kop_issuance_job UNIQUE (thesis_id, decree_type, period_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sk_kop_jobs_student ON public.sk_kop_issuance_jobs(student_id);
+CREATE INDEX IF NOT EXISTS idx_sk_kop_jobs_status ON public.sk_kop_issuance_jobs(status);
+CREATE INDEX IF NOT EXISTS idx_sk_kop_jobs_thesis_type ON public.sk_kop_issuance_jobs(thesis_id, decree_type);
+
+ALTER TABLE public.sk_kop_issuance_jobs ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "sk_kop_issuance_jobs_select" ON public.sk_kop_issuance_jobs;
+CREATE POLICY "sk_kop_issuance_jobs_select"
+ON public.sk_kop_issuance_jobs FOR SELECT
+TO authenticated
+USING (
+  student_id = auth.uid()
+  OR public.is_program_admin()
+  OR public.is_assigned_supervisor(thesis_id)
+);
+
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.sk_kop_issuance_jobs;
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+  WHEN undefined_object THEN NULL;
+END $$;
+
+-- 13.2 Helper RPC to flag missing Storage PDF for clean re-issuance (strictly authorized & eligible only)
+CREATE OR REPLACE FUNCTION public.request_sk_kop_reissue(
+  p_thesis_id UUID,
+  p_decree_type TEXT,
+  p_reason TEXT DEFAULT NULL
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_thesis public.thesis_submissions%ROWTYPE;
+  v_caller UUID := auth.uid();
+  v_eval JSONB;
+  v_updated INTEGER := 0;
+BEGIN
+  IF v_caller IS NULL THEN
+    RAISE EXCEPTION 'Autentikasi diperlukan.';
+  END IF;
+
+  IF p_decree_type NOT IN ('sk_progres_bab', 'sk_bimbingan') THEN
+    RAISE EXCEPTION 'Tipe SK KOP tidak valid.';
+  END IF;
+
+  SELECT * INTO v_thesis FROM public.thesis_submissions WHERE id = p_thesis_id LIMIT 1;
+  IF v_thesis.id IS NULL THEN
+    RETURN FALSE;
+  END IF;
+
+  IF NOT (
+    v_thesis.student_id = v_caller
+    OR public.is_program_admin()
+    OR public.is_assigned_supervisor(p_thesis_id)
+  ) THEN
+    RAISE EXCEPTION 'Unauthorized: Anda tidak memiliki akses untuk memulihkan dokumen SK KOP ini.';
+  END IF;
+
+  v_eval := public._eval_sk_kop_eligibility_internal(p_thesis_id, p_decree_type);
+  IF NOT COALESCE((v_eval->>'eligible')::BOOLEAN, FALSE) THEN
+    RETURN FALSE;
+  END IF;
+
+  UPDATE public.official_decrees
+  SET needs_reissue = TRUE,
+      updated_at = NOW()
+  WHERE thesis_id = p_thesis_id
+    AND decree_type = p_decree_type
+    AND is_latest = TRUE
+    AND COALESCE(needs_reissue, FALSE) = FALSE;
+
+  GET DIAGNOSTICS v_updated = ROW_COUNT;
+
+  IF v_updated > 0 THEN
+    INSERT INTO public.activity_logs (user_id, actor_name, actor_role, action, entity, entity_id, metadata)
+    VALUES (
+      v_caller,
+      'Sistem Pemulihan SK KOP',
+      COALESCE(public.current_user_role(), 'system'),
+      'flag_reissue_' || p_decree_type,
+      'official_decrees',
+      p_thesis_id,
+      jsonb_build_object('reason', COALESCE(NULLIF(TRIM(p_reason), ''), 'Pemulihan file PDF yang tidak ditemukan'))
+    );
+  END IF;
+
+  RETURN (v_updated > 0);
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.request_sk_kop_reissue(UUID, TEXT, TEXT) TO authenticated;
+
+-- 13.3 Upsert job status RPC with bounded retry counter & repeated-failure admin alerts
+CREATE OR REPLACE FUNCTION public.upsert_sk_kop_job_status(
+  p_thesis_id UUID,
+  p_decree_type TEXT,
+  p_status TEXT,
+  p_data_hash TEXT DEFAULT NULL,
+  p_last_error TEXT DEFAULT NULL,
+  p_storage_path TEXT DEFAULT NULL,
+  p_decree_id UUID DEFAULT NULL,
+  p_reset_retry BOOLEAN DEFAULT FALSE
+)
+RETURNS public.sk_kop_issuance_jobs
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_caller UUID := auth.uid();
+  v_thesis public.thesis_submissions%ROWTYPE;
+  v_period_key TEXT;
+  v_existing public.sk_kop_issuance_jobs%ROWTYPE;
+  v_result public.sk_kop_issuance_jobs%ROWTYPE;
+  v_next_retry_count INTEGER := 0;
+  v_max_retries INTEGER := 3;
+  v_next_retry_at TIMESTAMPTZ := NULL;
+  v_failed_at TIMESTAMPTZ := NULL;
+  v_issued_at TIMESTAMPTZ := NULL;
+  v_admin_notified_at TIMESTAMPTZ := NULL;
+  v_doc_label TEXT;
+  v_student_name TEXT;
+  v_admin_id UUID;
+BEGIN
+  IF v_caller IS NULL THEN
+    RAISE EXCEPTION 'Autentikasi diperlukan.';
+  END IF;
+
+  IF p_decree_type NOT IN ('sk_progres_bab', 'sk_bimbingan') THEN
+    RAISE EXCEPTION 'Tipe SK KOP tidak valid.';
+  END IF;
+
+  IF p_status NOT IN ('not_eligible', 'eligible', 'processing', 'issued', 'failed') THEN
+    RAISE EXCEPTION 'Status job SK KOP tidak valid.';
+  END IF;
+
+  SELECT * INTO v_thesis FROM public.thesis_submissions WHERE id = p_thesis_id LIMIT 1;
+  IF v_thesis.id IS NULL THEN
+    RAISE EXCEPTION 'Data tugas akhir tidak ditemukan.';
+  END IF;
+
+  IF NOT (
+    v_thesis.student_id = v_caller
+    OR public.is_program_admin()
+    OR public.is_assigned_supervisor(p_thesis_id)
+  ) THEN
+    RAISE EXCEPTION 'Unauthorized: Anda tidak memiliki akses ke job SK KOP mahasiswa ini.';
+  END IF;
+
+  v_period_key := COALESCE(v_thesis.period_id::TEXT, 'default');
+
+  SELECT * INTO v_existing
+  FROM public.sk_kop_issuance_jobs
+  WHERE thesis_id = p_thesis_id
+    AND decree_type = p_decree_type
+    AND period_key = v_period_key
+  FOR UPDATE;
+
+  IF FOUND THEN
+    v_max_retries := GREATEST(1, COALESCE(v_existing.max_retries, 3));
+    v_admin_notified_at := v_existing.admin_notified_at;
+    IF p_reset_retry OR (p_data_hash IS NOT NULL AND p_data_hash IS DISTINCT FROM v_existing.data_hash) THEN
+      v_next_retry_count := 0;
+      v_admin_notified_at := NULL;
+    ELSE
+      v_next_retry_count := COALESCE(v_existing.retry_count, 0);
+    END IF;
+  END IF;
+
+  IF p_status = 'issued' THEN
+    v_next_retry_count := 0;
+    v_failed_at := NULL;
+    v_next_retry_at := NULL;
+    v_issued_at := NOW();
+    v_admin_notified_at := NULL;
+  ELSIF p_status = 'failed' THEN
+    v_next_retry_count := v_next_retry_count + 1;
+    v_failed_at := NOW();
+    v_next_retry_at := NOW() + make_interval(mins => LEAST(60, 2 * v_next_retry_count));
+    v_issued_at := COALESCE(v_existing.issued_at, NULL);
+  ELSIF p_status = 'not_eligible' THEN
+    v_next_retry_count := 0;
+    v_failed_at := NULL;
+    v_next_retry_at := NULL;
+  END IF;
+
+  INSERT INTO public.sk_kop_issuance_jobs (
+    thesis_id, student_id, decree_type, period_key, status,
+    data_hash, retry_count, max_retries, last_error, failed_at,
+    next_retry_at, storage_path, decree_id, last_checked_at,
+    issued_at, admin_notified_at, updated_at
+  ) VALUES (
+    p_thesis_id, v_thesis.student_id, p_decree_type, v_period_key, p_status,
+    COALESCE(p_data_hash, v_existing.data_hash),
+    v_next_retry_count,
+    v_max_retries,
+    CASE WHEN p_status = 'failed' THEN LEFT(COALESCE(NULLIF(TRIM(p_last_error), ''), 'Gagal menerbitkan PDF SK KOP.'), 1000) ELSE NULL END,
+    v_failed_at,
+    v_next_retry_at,
+    COALESCE(NULLIF(TRIM(p_storage_path), ''), CASE WHEN p_status = 'issued' THEN v_existing.storage_path ELSE NULL END),
+    COALESCE(p_decree_id, CASE WHEN p_status = 'issued' THEN v_existing.decree_id ELSE NULL END),
+    NOW(),
+    v_issued_at,
+    v_admin_notified_at,
+    NOW()
+  )
+  ON CONFLICT (thesis_id, decree_type, period_key) DO UPDATE SET
+    status = EXCLUDED.status,
+    data_hash = COALESCE(EXCLUDED.data_hash, public.sk_kop_issuance_jobs.data_hash),
+    retry_count = EXCLUDED.retry_count,
+    last_error = EXCLUDED.last_error,
+    failed_at = EXCLUDED.failed_at,
+    next_retry_at = EXCLUDED.next_retry_at,
+    storage_path = COALESCE(EXCLUDED.storage_path, CASE WHEN EXCLUDED.status = 'issued' THEN public.sk_kop_issuance_jobs.storage_path ELSE NULL END),
+    decree_id = COALESCE(EXCLUDED.decree_id, CASE WHEN EXCLUDED.status = 'issued' THEN public.sk_kop_issuance_jobs.decree_id ELSE NULL END),
+    last_checked_at = NOW(),
+    issued_at = COALESCE(EXCLUDED.issued_at, public.sk_kop_issuance_jobs.issued_at),
+    admin_notified_at = EXCLUDED.admin_notified_at,
+    updated_at = NOW()
+  RETURNING * INTO v_result;
+
+  -- Alert admins once when repeated automatic failures reach max_retries
+  IF p_status = 'failed'
+     AND v_result.retry_count >= v_result.max_retries
+     AND v_result.admin_notified_at IS NULL
+  THEN
+    SELECT full_name INTO v_student_name FROM public.profiles WHERE id = v_thesis.student_id LIMIT 1;
+    v_doc_label := CASE p_decree_type
+      WHEN 'sk_progres_bab' THEN 'SK KOP Progres Bab'
+      ELSE 'SK KOP Bimbingan TA'
+    END;
+
+    FOR v_admin_id IN
+      SELECT p.id FROM public.profiles p
+      WHERE p.is_active = TRUE
+        AND (
+          p.role_code = 'super_admin'
+          OR (p.role_code = 'program_admin' AND (p.program_id IS NULL OR p.program_id = v_thesis.program_id))
+        )
+    LOOP
+      INSERT INTO public.notifications (user_id, title, message, category, entity_type, entity_id)
+      VALUES (
+        v_admin_id,
+        format('Gagal Berulang: %s', v_doc_label),
+        format(
+          '%s untuk %s gagal diterbitkan otomatis (%s/%s percobaan). Error: %s',
+          v_doc_label,
+          COALESCE(v_student_name, 'Mahasiswa'),
+          v_result.retry_count,
+          v_result.max_retries,
+          LEFT(COALESCE(v_result.last_error, 'Kesalahan tidak diketahui'), 250)
+        ),
+        'sk_kop_failure_alert',
+        'thesis_submissions',
+        p_thesis_id
+      );
+    END LOOP;
+
+    UPDATE public.sk_kop_issuance_jobs
+    SET admin_notified_at = NOW(), updated_at = NOW()
+    WHERE id = v_result.id
+    RETURNING * INTO v_result;
+  END IF;
+
+  RETURN v_result;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.upsert_sk_kop_job_status(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, UUID, BOOLEAN) TO authenticated;
+
+-- 13.4 Admin diagnostic RPC to inspect any stuck or failed SK KOP issuances
+CREATE OR REPLACE FUNCTION public.get_sk_kop_stuck_jobs()
+RETURNS TABLE (
+  thesis_id UUID,
+  student_id UUID,
+  student_name TEXT,
+  student_nim TEXT,
+  decree_type TEXT,
+  job_status TEXT,
+  retry_count INTEGER,
+  max_retries INTEGER,
+  last_error TEXT,
+  failed_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF NOT public.is_program_admin() THEN
+    RAISE EXCEPTION 'Unauthorized: hanya administrator yang dapat melihat daftar job SK KOP tertahan.';
+  END IF;
+
+  RETURN QUERY
+  SELECT
+    t.id,
+    t.student_id,
+    p.full_name,
+    p.nim_nip,
+    dt.decree_type,
+    COALESCE(j.status, 'eligible')::TEXT,
+    COALESCE(j.retry_count, 0),
+    COALESCE(j.max_retries, 3),
+    j.last_error,
+    j.failed_at,
+    COALESCE(j.updated_at, t.updated_at)
+  FROM public.thesis_submissions t
+  JOIN public.profiles p ON p.id = t.student_id
+  CROSS JOIN (VALUES ('sk_progres_bab'::TEXT), ('sk_bimbingan'::TEXT)) AS dt(decree_type)
+  LEFT JOIN public.sk_kop_issuance_jobs j
+    ON j.thesis_id = t.id
+   AND j.decree_type = dt.decree_type
+   AND j.period_key = COALESCE(t.period_id::TEXT, 'default')
+  LEFT JOIN public.official_decrees od
+    ON od.thesis_id = t.id
+   AND od.decree_type = dt.decree_type
+   AND od.is_latest = TRUE
+  WHERE t.status = 'approved'
+    AND (
+      j.status IN ('eligible', 'failed')
+      OR (j.status = 'processing' AND j.updated_at < NOW() - INTERVAL '10 minutes')
+      OR (
+        COALESCE((public._eval_sk_kop_eligibility_internal(t.id, dt.decree_type)->>'eligible')::BOOLEAN, FALSE) = TRUE
+        AND (
+          od.id IS NULL
+          OR COALESCE(od.needs_reissue, FALSE) = TRUE
+          OR COALESCE(od.assignment_hash, '') <> COALESCE(public._eval_sk_kop_eligibility_internal(t.id, dt.decree_type)->>'data_hash', '')
+        )
+      )
+    )
+  ORDER BY COALESCE(j.failed_at, j.updated_at, t.updated_at) DESC;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.get_sk_kop_stuck_jobs() TO authenticated;
+
+-- 13.5 Upgrade handle_sk_kop_auto_check to keep sk_kop_issuance_jobs synchronized automatically
+CREATE OR REPLACE FUNCTION public.handle_sk_kop_auto_check(
+  p_thesis_id UUID,
+  p_decree_type TEXT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_thesis public.thesis_submissions%ROWTYPE;
+  v_period_key TEXT;
+  v_eval JSONB;
+  v_eligible BOOLEAN;
+  v_hash TEXT;
+  v_latest public.official_decrees%ROWTYPE;
+  v_pending_category TEXT;
+  v_pending_title TEXT;
+  v_pending_message TEXT;
+  v_up_to_date BOOLEAN := FALSE;
+BEGIN
+  IF p_thesis_id IS NULL OR p_decree_type NOT IN ('sk_progres_bab', 'sk_bimbingan') THEN
+    RETURN;
+  END IF;
+
+  SELECT t.* INTO v_thesis FROM public.thesis_submissions t WHERE t.id = p_thesis_id LIMIT 1;
+  IF v_thesis.id IS NULL THEN
+    RETURN;
+  END IF;
+
+  v_period_key := COALESCE(v_thesis.period_id::TEXT, 'default');
+  v_eval := public._eval_sk_kop_eligibility_internal(p_thesis_id, p_decree_type);
+  v_eligible := COALESCE((v_eval->>'eligible')::BOOLEAN, FALSE);
+  v_hash := COALESCE(v_eval->>'data_hash', '');
+
+  SELECT od.* INTO v_latest
+  FROM public.official_decrees od
+  WHERE od.thesis_id = p_thesis_id
+    AND od.decree_type = p_decree_type
+    AND od.is_latest = TRUE
+  ORDER BY od.version_number DESC
+  LIMIT 1;
+
+  IF v_latest.id IS NOT NULL THEN
+    IF (NOT v_eligible) OR (COALESCE(v_latest.assignment_hash, '') <> v_hash) THEN
+      IF NOT COALESCE(v_latest.needs_reissue, FALSE) THEN
+        UPDATE public.official_decrees
+        SET needs_reissue = TRUE, updated_at = NOW()
+        WHERE id = v_latest.id;
+
+        INSERT INTO public.activity_logs (user_id, actor_name, actor_role, action, entity, entity_id, metadata)
+        VALUES (
+          auth.uid(),
+          'Sistem Otomatis',
+          'system',
+          'mark_reissue_' || p_decree_type,
+          'official_decrees',
+          v_latest.id,
+          jsonb_build_object('thesis_id', p_thesis_id, 'eligible', v_eligible)
+        );
+      END IF;
+    ELSE
+      v_up_to_date := (NOT COALESCE(v_latest.needs_reissue, FALSE));
+    END IF;
+  ELSIF NOT v_eligible AND v_thesis.status = 'approved' THEN
+    v_pending_category := 'sk_kop_pending_' || p_decree_type;
+    v_pending_title := CASE p_decree_type
+      WHEN 'sk_progres_bab' THEN 'SK KOP Progres Bab Belum Dapat Diterbitkan'
+      ELSE 'SK KOP Bimbingan TA Belum Dapat Diterbitkan'
+    END;
+    v_pending_message := 'SK KOP belum dapat diterbitkan. Masih terdapat persyaratan yang harus diselesaikan.';
+
+    IF NOT EXISTS (
+      SELECT 1 FROM public.notifications n
+      WHERE n.user_id = v_thesis.student_id
+        AND n.category = v_pending_category
+        AND n.entity_type = 'thesis_submissions'
+        AND n.entity_id = p_thesis_id
+    ) THEN
+      IF (p_decree_type = 'sk_progres_bab' AND EXISTS (SELECT 1 FROM public.thesis_progress tp WHERE tp.thesis_id = p_thesis_id AND tp.submitted_at IS NOT NULL))
+         OR (p_decree_type = 'sk_bimbingan' AND EXISTS (SELECT 1 FROM public.supervision_sessions ss WHERE ss.thesis_id = p_thesis_id)) THEN
+        INSERT INTO public.notifications (user_id, title, message, category, entity_type, entity_id)
+        VALUES (v_thesis.student_id, v_pending_title, v_pending_message, v_pending_category, 'thesis_submissions', p_thesis_id);
+      END IF;
+    END IF;
+  END IF;
+
+  -- Keep persistent job status table in sync (never leaves eligible records invisible)
+  IF v_up_to_date THEN
+    INSERT INTO public.sk_kop_issuance_jobs (
+      thesis_id, student_id, decree_type, period_key, status,
+      data_hash, retry_count, last_error, failed_at, next_retry_at,
+      storage_path, decree_id, last_checked_at, issued_at, updated_at
+    ) VALUES (
+      p_thesis_id, v_thesis.student_id, p_decree_type, v_period_key, 'issued',
+      v_hash, 0, NULL, NULL, NULL,
+      v_latest.file_path, v_latest.id, NOW(), v_latest.created_at, NOW()
+    )
+    ON CONFLICT (thesis_id, decree_type, period_key) DO UPDATE SET
+      status = 'issued',
+      data_hash = EXCLUDED.data_hash,
+      retry_count = 0,
+      last_error = NULL,
+      failed_at = NULL,
+      next_retry_at = NULL,
+      storage_path = EXCLUDED.storage_path,
+      decree_id = EXCLUDED.decree_id,
+      last_checked_at = NOW(),
+      updated_at = NOW();
+  ELSIF v_eligible THEN
+    INSERT INTO public.sk_kop_issuance_jobs (
+      thesis_id, student_id, decree_type, period_key, status,
+      data_hash, retry_count, last_error, last_checked_at, updated_at
+    ) VALUES (
+      p_thesis_id, v_thesis.student_id, p_decree_type, v_period_key, 'eligible',
+      v_hash, 0, NULL, NOW(), NOW()
+    )
+    ON CONFLICT (thesis_id, decree_type, period_key) DO UPDATE SET
+      status = CASE
+        WHEN public.sk_kop_issuance_jobs.data_hash IS DISTINCT FROM EXCLUDED.data_hash THEN 'eligible'
+        WHEN public.sk_kop_issuance_jobs.status IN ('not_eligible', 'issued') THEN 'eligible'
+        ELSE public.sk_kop_issuance_jobs.status
+      END,
+      data_hash = EXCLUDED.data_hash,
+      retry_count = CASE
+        WHEN public.sk_kop_issuance_jobs.data_hash IS DISTINCT FROM EXCLUDED.data_hash THEN 0
+        ELSE public.sk_kop_issuance_jobs.retry_count
+      END,
+      last_error = CASE
+        WHEN public.sk_kop_issuance_jobs.data_hash IS DISTINCT FROM EXCLUDED.data_hash THEN NULL
+        ELSE public.sk_kop_issuance_jobs.last_error
+      END,
+      admin_notified_at = CASE
+        WHEN public.sk_kop_issuance_jobs.data_hash IS DISTINCT FROM EXCLUDED.data_hash THEN NULL
+        ELSE public.sk_kop_issuance_jobs.admin_notified_at
+      END,
+      last_checked_at = NOW(),
+      updated_at = NOW();
+  ELSE
+    INSERT INTO public.sk_kop_issuance_jobs (
+      thesis_id, student_id, decree_type, period_key, status,
+      data_hash, retry_count, last_error, failed_at, next_retry_at,
+      last_checked_at, updated_at
+    ) VALUES (
+      p_thesis_id, v_thesis.student_id, p_decree_type, v_period_key, 'not_eligible',
+      v_hash, 0, NULL, NULL, NULL, NOW(), NOW()
+    )
+    ON CONFLICT (thesis_id, decree_type, period_key) DO UPDATE SET
+      status = 'not_eligible',
+      data_hash = EXCLUDED.data_hash,
+      retry_count = 0,
+      last_error = NULL,
+      failed_at = NULL,
+      next_retry_at = NULL,
+      last_checked_at = NOW(),
+      updated_at = NOW();
+  END IF;
+END;
+$$;
+
+-- 13.6 Explicit execute grant on 20-argument save_official_decree
+GRANT EXECUTE ON FUNCTION public.save_official_decree(
+  UUID, UUID, TEXT, TEXT, DATE, UUID, TEXT, TEXT, TEXT, TEXT,
+  TEXT, TEXT, INTEGER, TEXT, JSONB, TEXT, TEXT, TEXT, BIGINT, TEXT
+) TO authenticated;
+
+

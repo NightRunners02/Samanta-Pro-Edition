@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -12,14 +12,21 @@ import {
   Upload,
   UserCheck,
 } from 'lucide-react';
+import { SkKopProgressGuidanceSection } from '../../components/student/SkKopProgressGuidanceSection';
 import { DocumentViewerModal } from '../../components/ui/DocumentViewerModal';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { FileUploadField } from '../../components/ui/FileUploadField';
 import { Drawer, Modal } from '../../components/ui/Modal';
 import { TableSkeleton } from '../../components/ui/Skeleton';
-import { StatusBadge } from '../../components/ui/StatusBadge';
+import { CHAPTER_PROGRESS_STATUS_LABELS, StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+import {
+  ensureSkKopDecreeIfEligible,
+  evaluateSkKopEligibility,
+  loadSkKopIssuanceJobs,
+  mapJobToIssuanceState,
+} from '../../lib/decreeService';
 import { logActivity, sendNotification, supabase, uploadPrivateDocument } from '../../lib/supabase';
 import {
   CHAPTER_TITLES,
@@ -29,7 +36,11 @@ import {
   isChapterConfirmed,
 } from '../../lib/utils';
 import type {
+  DecreeType,
   DocumentCategory,
+  OfficialDecree,
+  SkKopEligibilityResult,
+  SkKopIssuanceState,
   ThesisDocument,
   ThesisProgress,
   ThesisSubmission,
@@ -66,6 +77,12 @@ export function ChapterProgressPage() {
   const [supervisors, setSupervisors] = useState<ThesisSupervisor[]>([]);
   const [chapters, setChapters] = useState<ThesisProgress[]>([]);
   const [docsByChapter, setDocsByChapter] = useState<Record<number, ThesisDocument[]>>({});
+  const [skDecrees, setSkDecrees] = useState<OfficialDecree[]>([]);
+  const [skEligibility, setSkEligibility] = useState<SkKopEligibilityResult | null>(null);
+  const [skIssuanceState, setSkIssuanceState] = useState<SkKopIssuanceState | null>(null);
+  const [skEligibilityError, setSkEligibilityError] = useState<string | null>(null);
+  const [generatingDecreeType, setGeneratingDecreeType] = useState<DecreeType | null>(null);
+  const attemptedSkRef = useRef<Record<string, { inFlight: boolean; done: boolean }>>({});
 
   const [uploadTarget, setUploadTarget] = useState<ThesisProgress | null>(null);
   const [detailChapter, setDetailChapter] = useState<ThesisProgress | null>(null);
@@ -92,7 +109,7 @@ export function ChapterProgressPage() {
       setThesis(currentThesis);
 
       if (currentThesis) {
-        const [{ data: supData }, { data: chapInit }, { data: allDocs }] = await Promise.all([
+        const [{ data: supData }, { data: chapInit }, { data: allDocs }, { data: decreeData }, eligRes, jobsMap] = await Promise.all([
           supabase
             .from('thesis_supervisors')
             .select('*, lecturer:profiles!thesis_supervisors_lecturer_id_fkey(*)')
@@ -111,6 +128,14 @@ export function ChapterProgressPage() {
             .eq('thesis_id', currentThesis.id)
             .in('category', ['chapter_1', 'chapter_2', 'chapter_3', 'chapter_4', 'chapter_5'])
             .order('version_number', { ascending: false }),
+          supabase
+            .from('official_decrees')
+            .select('*')
+            .eq('thesis_id', currentThesis.id)
+            .eq('decree_type', 'sk_progres_bab')
+            .order('version_number', { ascending: false }),
+          evaluateSkKopEligibility(currentThesis.id, 'sk_progres_bab'),
+          loadSkKopIssuanceJobs(currentThesis.id),
         ]);
 
         let chapData = chapInit;
@@ -144,10 +169,25 @@ export function ChapterProgressPage() {
           grouped[chNum].push(doc);
         }
         setDocsByChapter(grouped);
+        setSkDecrees((decreeData || []) as OfficialDecree[]);
+        if (eligRes.error) {
+          setSkEligibilityError(eligRes.error);
+          setSkEligibility(null);
+        } else {
+          setSkEligibilityError(null);
+          setSkEligibility(eligRes.single || null);
+        }
+        setSkIssuanceState((prev) =>
+          prev?.status === 'processing' ? prev : mapJobToIssuanceState(jobsMap.sk_progres_bab)
+        );
       } else {
         setSupervisors([]);
         setChapters([]);
         setDocsByChapter({});
+        setSkDecrees([]);
+        setSkEligibility(null);
+        setSkIssuanceState(null);
+        setSkEligibilityError(null);
       }
 
       if (!opts?.silent) setLoading(false);
@@ -170,11 +210,109 @@ export function ChapterProgressPage() {
         { event: '*', schema: 'public', table: 'thesis_documents', filter: `student_id=eq.${profile.id}` },
         () => loadData({ silent: true })
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'official_decrees', filter: `student_id=eq.${profile.id}` },
+        () => loadData({ silent: true })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'sk_kop_issuance_jobs', filter: `student_id=eq.${profile.id}` },
+        () => loadData({ silent: true })
+      )
       .subscribe();
     return () => {
       supabase.removeChannel(channel);
     };
   }, [loadData, profile?.id]);
+
+  const handleRetrySkKop = useCallback(async () => {
+    if (!thesis) return;
+    if (skEligibility?.data_hash) {
+      delete attemptedSkRef.current[`${thesis.id}:sk_progres_bab:${skEligibility.data_hash}`];
+    }
+    setGeneratingDecreeType('sk_progres_bab');
+    const res = await ensureSkKopDecreeIfEligible({
+      thesisId: thesis.id,
+      decreeType: 'sk_progres_bab',
+      actorProfileId: profile?.id || null,
+      isAdminAction: false,
+      forceRetry: true,
+      onStatusChange: (nextState) => setSkIssuanceState(nextState),
+    });
+    setGeneratingDecreeType(null);
+    if (res.data) {
+      const created = res.data;
+      setSkDecrees((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+      showToast('SK KOP Progres Tugas Akhir Per Bab berhasil diterbitkan', 'success');
+      loadData({ silent: true });
+    } else if (res.error) {
+      showToast('Penerbitan SK KOP gagal', 'error', res.error);
+    }
+  }, [thesis, skEligibility?.data_hash, profile?.id, showToast, loadData]);
+
+  useEffect(() => {
+    if (loading || !thesis || !skEligibility?.eligible) return;
+    const latest = skDecrees
+      .filter((d) => d.decree_type === 'sk_progres_bab')
+      .sort((a, b) => b.version_number - a.version_number)
+      .find((d) => d.is_latest);
+    if (latest && !latest.needs_reissue && latest.assignment_hash === skEligibility.data_hash) {
+      return;
+    }
+    if (skIssuanceState?.status === 'processing') return;
+    if (skIssuanceState?.status === 'failed' && skIssuanceState.retryCount >= skIssuanceState.maxRetries) {
+      return;
+    }
+
+    const key = `${thesis.id}:sk_progres_bab:${skEligibility.data_hash}`;
+    const tracker = attemptedSkRef.current[key];
+    if (tracker?.inFlight || tracker?.done) return;
+    attemptedSkRef.current[key] = { inFlight: true, done: false };
+
+    const run = async () => {
+      setGeneratingDecreeType('sk_progres_bab');
+      try {
+        const res = await ensureSkKopDecreeIfEligible({
+          thesisId: thesis.id,
+          decreeType: 'sk_progres_bab',
+          actorProfileId: profile?.id || null,
+          isAdminAction: false,
+          onStatusChange: (nextState) => setSkIssuanceState(nextState),
+        });
+        if (res.data) {
+          const created = res.data;
+          attemptedSkRef.current[key] = { inFlight: false, done: true };
+          setSkDecrees((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+          showToast('SK KOP Progres Tugas Akhir Per Bab berhasil diterbitkan otomatis', 'success');
+        } else {
+          attemptedSkRef.current[key] = {
+            inFlight: false,
+            done: true,
+          };
+          if (res.error) {
+            showToast('Penerbitan SK KOP otomatis gagal', 'error', res.error);
+          }
+        }
+      } catch (err) {
+        attemptedSkRef.current[key] = { inFlight: false, done: true };
+        const msg = err instanceof Error ? err.message : 'Terjadi kesalahan saat menerbitkan SK KOP.';
+        setSkIssuanceState({
+          status: 'failed',
+          error: msg,
+          failedAt: new Date().toISOString(),
+          retryCount: 1,
+          maxRetries: 3,
+          nextRetryAt: null,
+          storagePath: null,
+        });
+        showToast('Penerbitan SK KOP otomatis gagal', 'error', msg);
+      } finally {
+        setGeneratingDecreeType(null);
+      }
+    };
+    run();
+  }, [loading, thesis, skEligibility, skDecrees, skIssuanceState, profile?.id, showToast]);
 
   const handleUploadChapter = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -320,11 +458,32 @@ export function ChapterProgressPage() {
           const isLocked = effectiveStatus === 'locked';
           const isConfirmed = isChapterConfirmed(effectiveStatus);
           const isNeedsRevision = effectiveStatus === 'needs_revision';
+          const isWaiting =
+            effectiveStatus === 'waiting_review' ||
+            effectiveStatus === 'waiting_confirmation' ||
+            effectiveStatus === 'submitted';
           const versions = docsByChapter[ch.chapter_number] || [];
           const displayTitle = CHAPTER_TITLES[ch.chapter_number] || ch.chapter_title;
           const prevTitle = num > 1 ? CHAPTER_TITLES[num - 1] : null;
           const reviewerName =
             ch.approver?.full_name || ch.reviewer?.full_name || supervisorNames;
+          const statusLabel = isConfirmed
+            ? 'Disetujui'
+            : isNeedsRevision
+              ? 'Perlu Revisi'
+              : isWaiting
+                ? 'Menunggu Pemeriksaan'
+                : ch.revision_count > 0 || Boolean(ch.latest_document)
+                  ? 'Sedang Direvisi'
+                  : 'Belum Dikerjakan';
+          const checkStatusText = isConfirmed
+            ? 'Selesai Diperiksa & Disetujui'
+            : isNeedsRevision
+              ? 'Sudah Diperiksa (Ada Revisi)'
+              : isWaiting
+                ? 'Menunggu Pemeriksaan Dosen'
+                : 'Belum Diperiksa';
+          const chapterPct = isConfirmed ? 100 : isWaiting ? 60 : isNeedsRevision ? 40 : ch.latest_document ? 50 : 0;
 
           return (
             <div
@@ -337,7 +496,7 @@ export function ChapterProgressPage() {
               )}
             >
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                <div className="space-y-1.5 min-w-0">
+                <div className="space-y-1.5 min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2.5">
                     <span className="text-xs font-mono font-semibold text-slate-500 dark:text-slate-400">
                       0{ch.chapter_number}
@@ -347,10 +506,19 @@ export function ChapterProgressPage() {
                     </h2>
                     <StatusBadge
                       status={
-                        effectiveStatus === 'active'
-                          ? 'in_progress'
-                          : effectiveStatus
+                        isLocked
+                          ? 'locked'
+                          : isConfirmed
+                            ? 'approved'
+                            : isNeedsRevision
+                              ? 'needs_revision'
+                              : isWaiting
+                                ? 'waiting_review'
+                                : ch.revision_count > 0 || ch.latest_document
+                                  ? 'in_progress'
+                                  : 'not_started'
                       }
+                      customLabel={statusLabel}
                     />
                   </div>
 
@@ -358,28 +526,49 @@ export function ChapterProgressPage() {
                     <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                       <Lock className="w-3.5 h-3.5 shrink-0" />
                       <span>
-                        Terkunci — Selesaikan dan dapatkan konfirmasi {prevTitle} terlebih dahulu.
+                        Terkunci — Selesaikan dan dapatkan persetujuan {prevTitle} terlebih dahulu.
                       </span>
                     </p>
                   ) : (
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                      <span className="font-mono tabular-nums">
-                        Status Kontribusi: {isConfirmed ? '100% (Dikonfirmasi)' : '0% (Belum Dikonfirmasi)'}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">Revisi: {ch.revision_count}x</span>
-                      {ch.submitted_at && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono">Dikirim {formatDateTime(ch.submitted_at)}</span>
-                        </>
-                      )}
-                      {ch.reviewed_at && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono">Diperiksa {formatDateTime(ch.reviewed_at)}</span>
-                        </>
-                      )}
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                        <span>
+                          Pemeriksaan: <strong className="font-medium text-slate-700 dark:text-slate-300">{checkStatusText}</strong>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          Persetujuan:{' '}
+                          <strong className={cn('font-medium', isConfirmed ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-700 dark:text-slate-300')}>
+                            {isConfirmed ? 'Disetujui' : 'Belum Disetujui'}
+                          </strong>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">Revisi: {ch.revision_count}x</span>
+                        {ch.submitted_at && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono">Diunggah {formatDateTime(ch.submitted_at)}</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2.5 max-w-md">
+                        <div className="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                          <div
+                            className={cn(
+                              'h-full transition-all duration-300',
+                              isConfirmed
+                                ? 'bg-emerald-600'
+                                : isNeedsRevision
+                                  ? 'bg-amber-500'
+                                  : 'bg-blue-600'
+                            )}
+                            style={{ width: `${chapterPct}%` }}
+                          />
+                        </div>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
+                          {chapterPct}%
+                        </span>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -468,6 +657,19 @@ export function ChapterProgressPage() {
         })}
       </div>
 
+      {/* Automatic SK KOP Card for Progres Tugas Akhir Per Bab */}
+      <SkKopProgressGuidanceSection
+        thesis={thesis}
+        studentProfile={profile}
+        decrees={skDecrees}
+        eligibility={{ sk_progres_bab: skEligibility }}
+        issuanceStates={{ sk_progres_bab: skIssuanceState }}
+        generatingType={generatingDecreeType}
+        visibleTypes={['sk_progres_bab']}
+        eligibilityError={skEligibilityError}
+        onRetry={handleRetrySkKop}
+      />
+
       {/* Upload Modal */}
       <Modal
         open={Boolean(uploadTarget)}
@@ -533,10 +735,10 @@ export function ChapterProgressPage() {
                 <p className="text-slate-500">Status Bab</p>
                 <div className="mt-1">
                   <StatusBadge
-                    status={
-                      normalizeChapterStatus(detailChapter, chapters) === 'active'
-                        ? 'in_progress'
-                        : normalizeChapterStatus(detailChapter, chapters)
+                    status={normalizeChapterStatus(detailChapter, chapters)}
+                    customLabel={
+                      CHAPTER_PROGRESS_STATUS_LABELS[normalizeChapterStatus(detailChapter, chapters)] ||
+                      undefined
                     }
                   />
                 </div>

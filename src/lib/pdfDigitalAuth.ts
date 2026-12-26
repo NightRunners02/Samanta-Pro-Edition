@@ -224,7 +224,7 @@ export function drawQrDigitalSignatureAuth(
   doc.setDrawColor(203, 213, 225);
   doc.setLineWidth(0.28);
   doc.roundedRect(qrX - 0.8, qrY - 0.8, qrSize + 1.6, qrSize + 1.6, 1.0, 1.0, 'FD');
-  doc.addImage(opts.qrDataUrl, 'PNG', qrX, qrY, qrSize, qrSize);
+  doc.addImage(opts.qrDataUrl, 'PNG', qrX, qrY, qrSize, qrSize, 'qr-verify-code', 'FAST');
 
   const badgeMaxW = Math.max(24, opts.x + textMaxW - metaX);
   doc.setFont('times', 'bold');

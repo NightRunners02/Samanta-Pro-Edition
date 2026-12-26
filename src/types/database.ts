@@ -50,7 +50,8 @@ export type GuidanceStatus =
   | 'scheduled'
   | 'completed'
   | 'rejected'
-  | 'rescheduled';
+  | 'rescheduled'
+  | 'needs_revision';
 
 export type ChapterStatus =
   | 'locked'
@@ -705,7 +706,7 @@ export interface LecturerQuotaSummary {
   is_available: boolean;
 }
 
-export type DecreeType = 'sk_pembimbing' | 'sk_penguji';
+export type DecreeType = 'sk_pembimbing' | 'sk_penguji' | 'sk_progres_bab' | 'sk_bimbingan';
 
 export interface DecreePersonSnapshot {
   lecturer_id: string;
@@ -714,6 +715,30 @@ export interface DecreePersonSnapshot {
   role_label: string;
   position: string | null;
   research_field: string | null;
+}
+
+export interface DecreeChapterSnapshot {
+  chapter_number: number;
+  chapter_title: string;
+  status: string;
+  status_label: string;
+  submitted_at: string | null;
+  reviewed_at: string | null;
+  approved_at: string | null;
+  revision_count: number;
+  reviewer_name: string | null;
+  feedback: string | null;
+}
+
+export interface DecreeGuidanceSnapshot {
+  scheduled_date: string;
+  scheduled_time: string;
+  chapter_number: number | null;
+  topic: string;
+  lecturer_name: string;
+  lecturer_notes: string | null;
+  status: string;
+  status_label: string;
 }
 
 export interface OfficialDecreeSnapshot {
@@ -727,9 +752,95 @@ export interface OfficialDecreeSnapshot {
   program_degree?: string;
   supervisors?: DecreePersonSnapshot[];
   examiners?: DecreePersonSnapshot[];
+  chapters?: DecreeChapterSnapshot[];
+  guidance_sessions?: DecreeGuidanceSnapshot[];
+  min_guidance_sessions?: number | null;
+  guidance_config_source?: string | null;
+  approved_guidance_count?: number;
+  total_guidance_count?: number;
   exam_date?: string | null;
   exam_time?: string | null;
   room_name?: string | null;
+}
+
+export type SkKopEligibilityState =
+  | 'incomplete'
+  | 'waiting_approval'
+  | 'eligible'
+  | 'blocked_error';
+
+export interface SkKopEligibilityCheck {
+  key: string;
+  label: string;
+  met: boolean;
+}
+
+export interface SkKopEligibilityResult {
+  decree_type: 'sk_progres_bab' | 'sk_bimbingan';
+  eligible: boolean;
+  state: SkKopEligibilityState;
+  missing_requirements: string[];
+  checks: SkKopEligibilityCheck[];
+  data_hash: string;
+  metrics: {
+    total_chapters?: number;
+    recorded_chapters?: number;
+    uploaded_chapters?: number;
+    approved_chapters?: number;
+    revision_chapters?: number;
+    waiting_chapters?: number;
+    total_sessions?: number;
+    approved_sessions?: number;
+    waiting_sessions?: number;
+    revision_sessions?: number;
+    rejected_sessions?: number;
+    min_guidance_sessions?: number | null;
+    config_source?: string | null;
+    has_supervisor?: boolean;
+    supervisor_count?: number;
+    faculty_name?: string | null;
+    program_name?: string | null;
+    dean_configured?: boolean;
+  };
+}
+
+export type SkKopDocumentStatus =
+  | 'not_eligible'
+  | 'eligible'
+  | 'processing'
+  | 'issued'
+  | 'failed';
+
+export interface SkKopIssuanceState {
+  status: SkKopDocumentStatus;
+  error: string | null;
+  failedAt: string | null;
+  retryCount: number;
+  maxRetries: number;
+  nextRetryAt: string | null;
+  storagePath: string | null;
+}
+
+export interface SkKopIssuanceJob {
+  id: string;
+  thesis_id: string;
+  student_id: string;
+  decree_type: 'sk_progres_bab' | 'sk_bimbingan';
+  period_key: string;
+  status: SkKopDocumentStatus;
+  data_hash: string | null;
+  retry_count: number;
+  max_retries: number;
+  last_error: string | null;
+  failed_at: string | null;
+  next_retry_at: string | null;
+  storage_path: string | null;
+  decree_id: string | null;
+  last_checked_at: string;
+  issued_at: string | null;
+  admin_notified_at: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface OfficialDecree {
