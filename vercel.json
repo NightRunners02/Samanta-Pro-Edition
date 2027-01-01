@@ -1,8 +1,82 @@
 {
-  "rewrites": [
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "cleanUrls": true,
+  "trailingSlash": false,
+  "headers": [
+    {
+      "source": "/assets/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    },
     {
       "source": "/(.*)",
-      "destination": "/index.html"
+      "headers": [
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        }
+      ]
     }
+  ],
+  "rewrites": [
+    { "source": "/login", "destination": "/index.html" },
+    { "source": "/register", "destination": "/index.html" },
+    { "source": "/verify/:code", "destination": "/index.html" },
+    { "source": "/verify-document/:code", "destination": "/index.html" },
+    { "source": "/verify-certificate/:code", "destination": "/index.html" },
+
+    { "source": "/dashboard", "destination": "/index.html" },
+
+    { "source": "/pengajuan-judul", "destination": "/index.html" },
+    { "source": "/bimbingan-ta", "destination": "/index.html" },
+    { "source": "/progres-bab", "destination": "/index.html" },
+    { "source": "/document-center", "destination": "/index.html" },
+    { "source": "/pendaftaran-ujian-ta", "destination": "/index.html" },
+    { "source": "/jadwal-ujian-ta", "destination": "/index.html" },
+    { "source": "/penilaian-ujian", "destination": "/index.html" },
+    { "source": "/revisi-ta", "destination": "/index.html" },
+    { "source": "/kelulusan", "destination": "/index.html" },
+    { "source": "/kelulusan/plagiasi", "destination": "/index.html" },
+    { "source": "/sertifikat-kelulusan", "destination": "/index.html" },
+
+    { "source": "/pembimbingan/mahasiswa", "destination": "/index.html" },
+    { "source": "/pembimbingan/sesi", "destination": "/index.html" },
+    { "source": "/pembimbingan/pemeriksaan-bab", "destination": "/index.html" },
+    { "source": "/pengujian/jadwal-penilaian", "destination": "/index.html" },
+
+    { "source": "/admin/mahasiswa", "destination": "/index.html" },
+    { "source": "/admin/dosen", "destination": "/index.html" },
+    { "source": "/admin/role-access", "destination": "/index.html" },
+    { "source": "/admin/pengajuan-judul", "destination": "/index.html" },
+    { "source": "/admin/pembimbing", "destination": "/index.html" },
+    { "source": "/admin/monitoring-bimbingan", "destination": "/index.html" },
+    { "source": "/admin/verifikasi-dokumen", "destination": "/index.html" },
+    { "source": "/admin/pendaftaran-ujian", "destination": "/index.html" },
+    { "source": "/admin/penjadwalan-ujian", "destination": "/index.html" },
+    { "source": "/admin/penguji", "destination": "/index.html" },
+    { "source": "/admin/penilaian", "destination": "/index.html" },
+    { "source": "/admin/plagiasi", "destination": "/index.html" },
+    { "source": "/admin/yudisium", "destination": "/index.html" },
+    { "source": "/admin/periode-akademik", "destination": "/index.html" },
+    { "source": "/admin/program-studi", "destination": "/index.html" },
+    { "source": "/admin/persyaratan", "destination": "/index.html" },
+    { "source": "/admin/laporan", "destination": "/index.html" },
+    { "source": "/admin/activity-logs", "destination": "/index.html" },
+    { "source": "/admin/pengaturan-sistem", "destination": "/index.html" },
+
+    { "source": "/kuota/dosen-pembimbing", "destination": "/index.html" },
+    { "source": "/kuota/dosen-penguji", "destination": "/index.html" },
+    { "source": "/notifikasi", "destination": "/index.html" },
+    { "source": "/profil", "destination": "/index.html" },
+
+    { "source": "/((?!assets/).*)", "destination": "/index.html" }
   ]
 }

@@ -193,7 +193,7 @@ flowchart LR
     ├── main.tsx
     ├── index.css                            # Konfigurasi Tailwind CSS v4 & tema
     ├── config/
-    │   └── navigation.ts                    # Definisi navigasi & submenu Kuota Pembimbing & Penguji
+    │   └── navigation.ts                    # Definisi menu sidebar, RBAC & pemetaan URL rute SPA
     ├── contexts/
     │   ├── AuthContext.tsx                  # Autentikasi, profil, avatar signed URL & pengaturan
     │   ├── ThemeContext.tsx                 # Pengelola tema Light / Dark
@@ -218,16 +218,61 @@ flowchart LR
     │   ├── admin/                           # Modal penerbitan SK, sertifikat & reset password
     │   ├── landing/                         # Primitif animasi & grafis halaman publik
     │   ├── layout/AppShell.tsx              # Sidebar, header, notifikasi & dropdown kuota
-    │   ├── shared/                          # Panel status revisi tugas akhir
+    │   ├── shared/
+    │   │   ├── LecturerQuotaView.tsx        # Komponen terpadu tabel/detail kuota dosen
+    │   │   └── ThesisRevisionStatusPanel.tsx # Panel status revisi tugas akhir
     │   ├── student/                         # Panel progres bimbingan, SK & sertifikat mahasiswa
     │   └── ui/                              # DataTable, Modal, DocumentViewer, FileUpload, Avatar, dll.
     └── pages/
-        ├── public/LandingPage.tsx           # Landing page publik, fasilitas lab & FAQ
-        ├── auth/AuthPages.tsx               # Login, Registrasi & Pemulihan Kata Sandi
-        ├── student/                         # Modul alur tugas akhir mahasiswa
-        ├── lecturer/                        # Modul dosen pembimbing & dosen penguji
-        ├── admin/                           # Modul pengguna, operasional, ujian, laporan & audit
-        └── shared/                          # Kuota dosen, verifikasi QR, notifikasi & profil
+        ├── public/
+        │   └── LandingPage.tsx              # Landing page publik, fasilitas lab & FAQ
+        ├── auth/
+        │   └── AuthPages.tsx                # Login, Registrasi & Pemulihan Kata Sandi
+        ├── student/                         # Folder khusus tiap menu sidebar Mahasiswa
+        │   ├── dashboard/                   # StudentDashboard.tsx
+        │   ├── title-submission/            # TitleSubmissionPage.tsx
+        │   ├── guidance/                    # ThesisGuidancePage.tsx
+        │   ├── chapters/                    # ChapterProgressPage.tsx
+        │   ├── documents/                   # DocumentCenterPage.tsx
+        │   ├── defense/                     # DefenseRegistrationPage.tsx
+        │   ├── exam-schedule/               # ExamSchedulePage.tsx
+        │   ├── exam-scores/                 # ExamScoresPage.tsx
+        │   ├── thesis-revisions/            # ThesisRevisionsPage.tsx
+        │   ├── yudisium/                    # YudisiumPage.tsx & PlagiarismPage.tsx
+        │   └── graduation-certificate/      # GraduationCertificatePage.tsx
+        ├── lecturer/                        # Folder khusus tiap menu sidebar Dosen
+        │   ├── dashboard/                   # LecturerDashboard.tsx
+        │   ├── supervisees/                 # SuperviseesPage.tsx
+        │   ├── guidance-management/         # GuidanceManagementPage.tsx
+        │   ├── chapter-review/              # ChapterReviewPage.tsx
+        │   └── examiner-schedule/           # ExaminerSchedulePage.tsx
+        ├── admin/                           # Folder khusus tiap menu sidebar Administrator
+        │   ├── dashboard/                   # AdminDashboard.tsx
+        │   ├── students/                    # StudentManagementPage.tsx
+        │   ├── lecturers/                   # LecturerManagementPage.tsx
+        │   ├── admins/                      # AdminManagementPage.tsx
+        │   ├── submissions/                 # AdminSubmissionsPage.tsx
+        │   ├── supervisors/                 # SupervisorAssignmentPage.tsx
+        │   ├── admin-guidance/              # AdminGuidancePage.tsx
+        │   ├── document-verification/       # DocumentVerificationPage.tsx
+        │   ├── admin-defense/               # AdminDefensePage.tsx
+        │   ├── exam-scheduling/             # ExamSchedulingPage.tsx
+        │   ├── examiners/                   # ExaminerManagementPage.tsx
+        │   ├── scores/                      # ScoreManagementPage.tsx
+        │   ├── admin-plagiarism/            # AdminPlagiarismPage.tsx
+        │   ├── admin-yudisium/              # GraduationManagementPage.tsx
+        │   ├── academic-periods/            # AcademicPeriodPage.tsx
+        │   ├── programs/                    # ProgramManagementPage.tsx
+        │   ├── requirements/                # RequirementsManagementPage.tsx
+        │   ├── reports/                     # ReportsPage.tsx
+        │   ├── activity-logs/               # ActivityLogsPage.tsx
+        │   └── system-settings/             # SystemSettingsPage.tsx
+        └── shared/                          # Folder khusus menu bersama & verifikasi publik
+            ├── quota-supervisors/           # SupervisorQuotaPage.tsx
+            ├── quota-examiners/             # ExaminerQuotaPage.tsx
+            ├── notifications/               # NotificationsPage.tsx
+            ├── profile/                     # ProfileSettingsPage.tsx
+            └── verification/                # CertificateVerificationPage.tsx
 ```
 
 ---
@@ -312,7 +357,7 @@ supabase/migrations/0004_taflow_complete.sql
 3. Tambahkan *Environment Variables* di **Project Settings → Environment Variables**:
    - `VITE_SUPABASE_URL`
    - `VITE_SUPABASE_ANON_KEY`
-4. Berkas `vercel.json` sudah dikonfigurasi untuk *rewrite* rute SPA agar navigasi client-side dan halaman verifikasi dokumen QR Code berjalan baik.
+4. Berkas `vercel.json` sudah dikonfigurasi dengan `cleanUrls`, `trailingSlash: false`, *cache header* aset statis `/assets/*`, header keamanan standar, serta *rewrite* eksplisit seluruh rute sidebar (`/dashboard`, `/pengajuan-judul`, `/pembimbingan/*`, `/pengujian/*`, `/kuota/*`, `/admin/*`, `/notifikasi`, `/profil`) dan verifikasi QR (`/verify/:code`) menuju `/index.html` agar navigasi langsung maupun *refresh* halaman berjalan tanpa 404.
 
 ---
 
@@ -326,24 +371,27 @@ supabase/migrations/0004_taflow_complete.sql
 
 ## Daftar Pustaka
 
-1. **Universitas Muhammadiyah Malang.** *Portal Resmi Universitas Muhammadiyah Malang*. Diakses dari [https://umm.ac.id/](https://umm.ac.id/).
-2. **SAMANTA – Universitas Muhammadiyah Malang.** *Sistem Manajemen Tugas Akhir (SAMANTA UMM)*. Diakses dari [https://samanta.umm.ac.id/](https://samanta.umm.ac.id/).
-3. **Program Studi Informatika Universitas Muhammadiyah Malang.** *Portal Resmi Program Studi Informatika UMM*. Diakses dari [https://informatika.umm.ac.id/](https://informatika.umm.ac.id/).
-4. **Program Studi Informatika Universitas Muhammadiyah Malang.** *Fasilitas Laboratorium Informatika UMM*. Diakses dari [https://informatika.umm.ac.id/fasilitas-laboratorium/](https://informatika.umm.ac.id/fasilitas-laboratorium/).
-5. **Laboratorium Informatika Universitas Muhammadiyah Malang (i-Lab).** *Portal Informasi dan Kegiatan Laboratorium Informatika UMM*. Diakses dari [https://i-lab.umm.ac.id/](https://i-lab.umm.ac.id/).
-6. **Meta Platforms, Inc. & Kontributor React.** *React Documentation (v19)*. Diakses dari [https://react.dev/](https://react.dev/).
-7. **Microsoft Corporation.** *TypeScript Documentation*. Diakses dari [https://www.typescriptlang.org/docs/](https://www.typescriptlang.org/docs/).
-8. **VoidZero Inc. & Kontributor Vite.** *Vite – Next Generation Frontend Tooling*. Diakses dari [https://vite.dev/](https://vite.dev/).
-9. **Tailwind Labs.** *Tailwind CSS v4 Documentation*. Diakses dari [https://tailwindcss.com/docs](https://tailwindcss.com/docs).
-10. **Supabase, Inc.** *Supabase Documentation: PostgreSQL, Auth, Realtime, Storage & Row Level Security*. Diakses dari [https://supabase.com/docs](https://supabase.com/docs).
-11. **PostgreSQL Global Development Group.** *PostgreSQL Documentation: Row Security Policies*. Diakses dari [https://www.postgresql.org/docs/current/ddl-rowsecurity.html](https://www.postgresql.org/docs/current/ddl-rowsecurity.html).
-12. **Motion.** *Motion for React Documentation*. Diakses dari [https://motion.dev/](https://motion.dev/).
-13. **Recharts Group.** *Recharts: A Composable Charting Library Built on React Components*. Diakses dari [https://recharts.org/](https://recharts.org/).
-14. **Lucide Contributors.** *Lucide Icons Documentation*. Diakses dari [https://lucide.dev/](https://lucide.dev/).
-15. **Parallax.** *jsPDF – Client-Side JavaScript PDF Generation*. Diakses dari [https://github.com/parallax/jsPDF](https://github.com/parallax/jsPDF).
-16. **Bengtsson, S.** *jsPDF-AutoTable – Table Plugin for jsPDF*. Diakses dari [https://github.com/simonbengtsson/jsPDF-AutoTable](https://github.com/simonbengtsson/jsPDF-AutoTable).
-17. **Day, R. (soldair).** *node-qrcode – QR Code / 2D Barcode Generator*. Diakses dari [https://github.com/soldair/node-qrcode](https://github.com/soldair/node-qrcode).
-18. **Vercel, Inc.** *Vercel Documentation*. Diakses dari [https://vercel.com/docs](https://vercel.com/docs).
+Klik tautan judul atau URL pada daftar pustaka di bawah ini untuk membuka dokumentasi dan portal rujukan resmi:
+
+1. **Universitas Muhammadiyah Malang.** [*Portal Resmi Universitas Muhammadiyah Malang*](https://umm.ac.id/). Diakses dari [https://umm.ac.id/](https://umm.ac.id/).
+2. **SAMANTA – Universitas Muhammadiyah Malang.** [*Sistem Manajemen Tugas Akhir (SAMANTA UMM)*](https://samanta.umm.ac.id/). Diakses dari [https://samanta.umm.ac.id/](https://samanta.umm.ac.id/).
+3. **Program Studi Informatika Universitas Muhammadiyah Malang.** [*Portal Resmi Program Studi Informatika UMM*](https://informatika.umm.ac.id/). Diakses dari [https://informatika.umm.ac.id/](https://informatika.umm.ac.id/).
+4. **Program Studi Informatika Universitas Muhammadiyah Malang.** [*Fasilitas Laboratorium Informatika UMM*](https://informatika.umm.ac.id/fasilitas-laboratorium/). Diakses dari [https://informatika.umm.ac.id/fasilitas-laboratorium/](https://informatika.umm.ac.id/fasilitas-laboratorium/).
+5. **Laboratorium Informatika Universitas Muhammadiyah Malang (i-Lab).** [*Portal Informasi dan Kegiatan Laboratorium Informatika UMM*](https://i-lab.umm.ac.id/). Diakses dari [https://i-lab.umm.ac.id/](https://i-lab.umm.ac.id/).
+6. **Meta Platforms, Inc. & Kontributor React.** [*React Documentation (v19)*](https://react.dev/). Diakses dari [https://react.dev/](https://react.dev/).
+7. **Microsoft Corporation.** [*TypeScript Documentation*](https://www.typescriptlang.org/docs/). Diakses dari [https://www.typescriptlang.org/docs/](https://www.typescriptlang.org/docs/).
+8. **VoidZero Inc. & Kontributor Vite.** [*Vite – Deploying a Static Site*](https://vite.dev/guide/static-deploy.html). Diakses dari [https://vite.dev/guide/static-deploy.html](https://vite.dev/guide/static-deploy.html).
+9. **Tailwind Labs.** [*Tailwind CSS v4 Documentation*](https://tailwindcss.com/docs). Diakses dari [https://tailwindcss.com/docs](https://tailwindcss.com/docs).
+10. **Supabase, Inc.** [*Supabase Documentation: PostgreSQL, Auth, Realtime, Storage & Row Level Security*](https://supabase.com/docs). Diakses dari [https://supabase.com/docs](https://supabase.com/docs).
+11. **PostgreSQL Global Development Group.** [*PostgreSQL Documentation: Row Security Policies*](https://www.postgresql.org/docs/current/ddl-rowsecurity.html). Diakses dari [https://www.postgresql.org/docs/current/ddl-rowsecurity.html](https://www.postgresql.org/docs/current/ddl-rowsecurity.html).
+12. **Motion.** [*Motion for React Documentation*](https://motion.dev/). Diakses dari [https://motion.dev/](https://motion.dev/).
+13. **Recharts Group.** [*Recharts: A Composable Charting Library Built on React Components*](https://recharts.org/). Diakses dari [https://recharts.org/](https://recharts.org/).
+14. **Lucide Contributors.** [*Lucide Icons Documentation*](https://lucide.dev/). Diakses dari [https://lucide.dev/](https://lucide.dev/).
+15. **Parallax.** [*jsPDF – Client-Side JavaScript PDF Generation*](https://github.com/parallax/jsPDF). Diakses dari [https://github.com/parallax/jsPDF](https://github.com/parallax/jsPDF).
+16. **Bengtsson, S.** [*jsPDF-AutoTable – Table Plugin for jsPDF*](https://github.com/simonbengtsson/jsPDF-AutoTable). Diakses dari [https://github.com/simonbengtsson/jsPDF-AutoTable](https://github.com/simonbengtsson/jsPDF-AutoTable).
+17. **Day, R. (soldair).** [*node-qrcode – QR Code / 2D Barcode Generator*](https://github.com/soldair/node-qrcode). Diakses dari [https://github.com/soldair/node-qrcode](https://github.com/soldair/node-qrcode).
+18. **Vercel, Inc.** [*Configuring Projects with `vercel.json` (Rewrites, Headers & Clean URLs)*](https://vercel.com/docs/project-configuration). Diakses dari [https://vercel.com/docs/project-configuration](https://vercel.com/docs/project-configuration).
+19. **MDN Web Docs (Mozilla).** [*History API (`pushState`, `replaceState`, and `popstate`)*](https://developer.mozilla.org/en-US/docs/Web/API/History_API). Diakses dari [https://developer.mozilla.org/en-US/docs/Web/API/History_API](https://developer.mozilla.org/en-US/docs/Web/API/History_API).
 
 ---
 

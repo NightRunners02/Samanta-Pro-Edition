@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { ToastProvider } from './contexts/ToastContext';
@@ -6,68 +7,56 @@ import { DatabaseSetupView } from './components/DatabaseSetupView';
 import { AppShell } from './components/layout/AppShell';
 import { AuthPages } from './pages/auth/AuthPages';
 import { LandingPage } from './pages/public/LandingPage';
-import { getNavItemsForRole } from './config/navigation';
+import { getNavItemsForRole, getPageIdFromPath, getPathForPageId } from './config/navigation';
 
 // Student Pages
-import { StudentDashboard } from './pages/student/StudentDashboard';
-import { TitleSubmissionPage } from './pages/student/TitleSubmissionPage';
-import { ThesisGuidancePage } from './pages/student/ThesisGuidancePage';
-import { ChapterProgressPage } from './pages/student/ChapterProgressPage';
-import { DocumentCenterPage } from './pages/student/DocumentCenterPage';
-import { DefenseRegistrationPage } from './pages/student/DefenseRegistrationPage';
-import {
-  ExamSchedulePage,
-  ExamScoresPage,
-  GraduationCertificatePage,
-  ThesisRevisionsPage,
-} from './pages/student/ExamGradSubPages';
-import { YudisiumPage } from './pages/student/YudisiumPage';
+import { StudentDashboard } from './pages/student/dashboard/StudentDashboard';
+import { TitleSubmissionPage } from './pages/student/title-submission/TitleSubmissionPage';
+import { ThesisGuidancePage } from './pages/student/guidance/ThesisGuidancePage';
+import { ChapterProgressPage } from './pages/student/chapters/ChapterProgressPage';
+import { DocumentCenterPage } from './pages/student/documents/DocumentCenterPage';
+import { DefenseRegistrationPage } from './pages/student/defense/DefenseRegistrationPage';
+import { ExamSchedulePage } from './pages/student/exam-schedule/ExamSchedulePage';
+import { ExamScoresPage } from './pages/student/exam-scores/ExamScoresPage';
+import { ThesisRevisionsPage } from './pages/student/thesis-revisions/ThesisRevisionsPage';
+import { YudisiumPage } from './pages/student/yudisium/YudisiumPage';
+import { GraduationCertificatePage } from './pages/student/graduation-certificate/GraduationCertificatePage';
 
 // Lecturer Pages
-import { LecturerDashboard } from './pages/lecturer/LecturerDashboard';
-import { SuperviseesPage } from './pages/lecturer/SuperviseesPage';
-import { GuidanceManagementPage } from './pages/lecturer/GuidanceManagementPage';
-import { ChapterReviewPage } from './pages/lecturer/ChapterReviewPage';
-import { ExaminerSchedulePage } from './pages/lecturer/ExaminerSchedulePage';
+import { LecturerDashboard } from './pages/lecturer/dashboard/LecturerDashboard';
+import { SuperviseesPage } from './pages/lecturer/supervisees/SuperviseesPage';
+import { GuidanceManagementPage } from './pages/lecturer/guidance-management/GuidanceManagementPage';
+import { ChapterReviewPage } from './pages/lecturer/chapter-review/ChapterReviewPage';
+import { ExaminerSchedulePage } from './pages/lecturer/examiner-schedule/ExaminerSchedulePage';
 
 // Admin Pages
-import { AdminDashboard } from './pages/admin/AdminDashboard';
-import { StudentManagementPage } from './pages/admin/StudentManagementPage';
-import { LecturerManagementPage } from './pages/admin/LecturerManagementPage';
-import { AdminManagementPage } from './pages/admin/AdminManagementPage';
-import {
-  AdminGuidancePage,
-  AdminSubmissionsPage,
-  DocumentVerificationPage,
-  SupervisorAssignmentPage,
-} from './pages/admin/AdminOperationsPages';
-import {
-  AdminDefensePage,
-  ExamSchedulingPage,
-  ExaminerManagementPage,
-} from './pages/admin/ExamSchedulingPage';
-import {
-  AdminPlagiarismPage,
-  GraduationManagementPage,
-  ScoreManagementPage,
-} from './pages/admin/AssessmentGraduationPages';
-import {
-  AcademicPeriodPage,
-  ProgramManagementPage,
-  RequirementsManagementPage,
-} from './pages/admin/ConfigurationPages';
-import {
-  ActivityLogsPage,
-  ReportsPage,
-  SystemSettingsPage,
-} from './pages/admin/ReportsAndAuditPages';
+import { AdminDashboard } from './pages/admin/dashboard/AdminDashboard';
+import { StudentManagementPage } from './pages/admin/students/StudentManagementPage';
+import { LecturerManagementPage } from './pages/admin/lecturers/LecturerManagementPage';
+import { AdminManagementPage } from './pages/admin/admins/AdminManagementPage';
+import { AdminSubmissionsPage } from './pages/admin/submissions/AdminSubmissionsPage';
+import { SupervisorAssignmentPage } from './pages/admin/supervisors/SupervisorAssignmentPage';
+import { AdminGuidancePage } from './pages/admin/admin-guidance/AdminGuidancePage';
+import { DocumentVerificationPage } from './pages/admin/document-verification/DocumentVerificationPage';
+import { AdminDefensePage } from './pages/admin/admin-defense/AdminDefensePage';
+import { ExamSchedulingPage } from './pages/admin/exam-scheduling/ExamSchedulingPage';
+import { ExaminerManagementPage } from './pages/admin/examiners/ExaminerManagementPage';
+import { ScoreManagementPage } from './pages/admin/scores/ScoreManagementPage';
+import { AdminPlagiarismPage } from './pages/admin/admin-plagiarism/AdminPlagiarismPage';
+import { GraduationManagementPage } from './pages/admin/admin-yudisium/GraduationManagementPage';
+import { AcademicPeriodPage } from './pages/admin/academic-periods/AcademicPeriodPage';
+import { ProgramManagementPage } from './pages/admin/programs/ProgramManagementPage';
+import { RequirementsManagementPage } from './pages/admin/requirements/RequirementsManagementPage';
+import { ReportsPage } from './pages/admin/reports/ReportsPage';
+import { ActivityLogsPage } from './pages/admin/activity-logs/ActivityLogsPage';
+import { SystemSettingsPage } from './pages/admin/system-settings/SystemSettingsPage';
 
 // Shared Pages
-import { CertificateVerificationPage } from './pages/shared/CertificateVerificationPage';
-import { LecturerQuotaPage } from './pages/shared/LecturerQuotaPage';
-import { NotificationsPage } from './pages/shared/NotificationsPage';
-import { ProfileSettingsPage } from './pages/shared/ProfileSettingsPage';
-import { Loader2 } from 'lucide-react';
+import { CertificateVerificationPage } from './pages/shared/verification/CertificateVerificationPage';
+import { SupervisorQuotaPage } from './pages/shared/quota-supervisors/SupervisorQuotaPage';
+import { ExaminerQuotaPage } from './pages/shared/quota-examiners/ExaminerQuotaPage';
+import { NotificationsPage } from './pages/shared/notifications/NotificationsPage';
+import { ProfileSettingsPage } from './pages/shared/profile/ProfileSettingsPage';
 
 function extractVerificationCodeFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
@@ -86,14 +75,59 @@ function extractVerificationCodeFromLocation(): string | null {
   return null;
 }
 
+function extractAuthViewFromLocation(): 'landing' | 'login' | 'register' {
+  if (typeof window === 'undefined') return 'landing';
+  const normalized = window.location.pathname.trim().replace(/\/+$/, '').toLowerCase();
+  if (normalized === '/login') return 'login';
+  if (normalized === '/register') return 'register';
+  return 'landing';
+}
+
+function hasPendingAuthCallbackParams(): boolean {
+  if (typeof window === 'undefined') return false;
+  const hash = window.location.hash || '';
+  const search = window.location.search || '';
+  return (
+    hash.includes('access_token=') ||
+    hash.includes('refresh_token=') ||
+    hash.includes('type=recovery') ||
+    search.includes('code=')
+  );
+}
+
 function TAFlowRouter() {
   const { user, profile, loading, schemaMissing, isPasswordRecovery, refreshSettings } = useAuth();
-  const [activePage, setActivePage] = useState<string>('dashboard');
-  const [authViewMode, setAuthViewMode] = useState<'landing' | 'login' | 'register'>('landing');
+  const [activePage, setActivePage] = useState<string>(() => {
+    if (typeof window === 'undefined') return 'dashboard';
+    return getPageIdFromPath(window.location.pathname) || 'dashboard';
+  });
+  const [authViewMode, setAuthViewMode] = useState<'landing' | 'login' | 'register'>(() =>
+    extractAuthViewFromLocation()
+  );
   const [verifyCode, setVerifyCode] = useState<string | null>(() => extractVerificationCodeFromLocation());
 
+  const navigateTo = useCallback((pageId: string) => {
+    setActivePage(pageId);
+    if (typeof window !== 'undefined') {
+      const nextPath = getPathForPageId(pageId);
+      if (window.location.pathname !== nextPath) {
+        window.history.pushState({ pageId }, '', nextPath);
+      }
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, []);
+
   useEffect(() => {
-    const onPopState = () => setVerifyCode(extractVerificationCodeFromLocation());
+    const onPopState = () => {
+      setVerifyCode(extractVerificationCodeFromLocation());
+      setAuthViewMode(extractAuthViewFromLocation());
+      const resolvedPage = getPageIdFromPath(window.location.pathname);
+      if (resolvedPage) {
+        setActivePage(resolvedPage);
+      } else {
+        setActivePage('dashboard');
+      }
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -101,13 +135,27 @@ function TAFlowRouter() {
   const role = profile?.role_code || 'student';
 
   useEffect(() => {
-    if (!profile) return;
+    if (!user || !profile || isPasswordRecovery || verifyCode) return;
+
     const allowed = getNavItemsForRole(profile.role_code);
     const isInternalStudentAlias = profile.role_code === 'student' && activePage === 'plagiarism';
-    if (!isInternalStudentAlias && !allowed.some((item) => item.id === activePage)) {
-      setActivePage('dashboard');
+    const safePage =
+      isInternalStudentAlias || allowed.some((item) => item.id === activePage)
+        ? activePage
+        : 'dashboard';
+
+    if (activePage !== safePage) {
+      setActivePage(safePage);
     }
-  }, [profile, activePage]);
+
+    if (typeof window !== 'undefined' && !hasPendingAuthCallbackParams()) {
+      const expectedPath = getPathForPageId(safePage);
+      const currentPath = window.location.pathname.replace(/\/+$/, '') || '/';
+      if (currentPath !== expectedPath) {
+        window.history.replaceState({ pageId: safePage }, '', expectedPath);
+      }
+    }
+  }, [user, profile, isPasswordRecovery, verifyCode, activePage]);
 
   if (schemaMissing) {
     return <DatabaseSetupView onRetry={refreshSettings} />;
@@ -147,6 +195,12 @@ function TAFlowRouter() {
         <LandingPage
           onOpenAuth={(mode = 'login') => {
             setAuthViewMode(mode);
+            if (typeof window !== 'undefined') {
+              const targetPath = mode === 'register' ? '/register' : '/login';
+              if (window.location.pathname !== targetPath) {
+                window.history.pushState({ auth: mode }, '', targetPath);
+              }
+            }
             window.scrollTo({ top: 0, behavior: 'auto' });
           }}
         />
@@ -157,6 +211,9 @@ function TAFlowRouter() {
         initialView={authViewMode === 'register' ? 'register' : 'login'}
         onBackToLanding={() => {
           setAuthViewMode('landing');
+          if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+            window.history.pushState({ auth: 'landing' }, '', '/');
+          }
           window.scrollTo({ top: 0, behavior: 'auto' });
         }}
       />
@@ -167,14 +224,15 @@ function TAFlowRouter() {
     // Role-based route guard
     const allowed = getNavItemsForRole(role);
     const isInternalStudentAlias = role === 'student' && activePage === 'plagiarism';
-    const safePage = isInternalStudentAlias || allowed.some((a) => a.id === activePage) ? activePage : 'dashboard';
+    const safePage =
+      isInternalStudentAlias || allowed.some((a) => a.id === activePage) ? activePage : 'dashboard';
 
     switch (safePage) {
       case 'dashboard':
-        if (role === 'student') return <StudentDashboard onNavigate={setActivePage} />;
+        if (role === 'student') return <StudentDashboard onNavigate={navigateTo} />;
         if (role === 'supervisor' || role === 'examiner')
-          return <LecturerDashboard onNavigate={setActivePage} />;
-        return <AdminDashboard onNavigate={setActivePage} />;
+          return <LecturerDashboard onNavigate={navigateTo} />;
+        return <AdminDashboard onNavigate={navigateTo} />;
 
       // Student
       case 'title-submission':
@@ -194,9 +252,9 @@ function TAFlowRouter() {
       case 'thesis-revisions':
         return <ThesisRevisionsPage />;
       case 'plagiarism':
-        return <YudisiumPage initialTab="plagiarism" onNavigate={setActivePage} />;
+        return <YudisiumPage initialTab="plagiarism" onNavigate={navigateTo} />;
       case 'yudisium':
-        return <YudisiumPage onNavigate={setActivePage} />;
+        return <YudisiumPage onNavigate={navigateTo} />;
       case 'graduation-certificate':
         return <GraduationCertificatePage />;
 
@@ -252,20 +310,20 @@ function TAFlowRouter() {
 
       // Shared
       case 'quota-supervisors':
-        return <LecturerQuotaPage category="supervisor" />;
+        return <SupervisorQuotaPage />;
       case 'quota-examiners':
-        return <LecturerQuotaPage category="examiner" />;
+        return <ExaminerQuotaPage />;
       case 'notifications':
-        return <NotificationsPage onNavigate={setActivePage} />;
+        return <NotificationsPage onNavigate={navigateTo} />;
       case 'profile':
         return <ProfileSettingsPage />;
       default:
-        return <StudentDashboard onNavigate={setActivePage} />;
+        return <StudentDashboard onNavigate={navigateTo} />;
     }
   };
 
   return (
-    <AppShell activePage={activePage} onNavigate={setActivePage}>
+    <AppShell activePage={activePage} onNavigate={navigateTo}>
       {renderPage()}
     </AppShell>
   );
